@@ -1,0 +1,408 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { validateManifest } = require('./manifest');
+const { validateGuardSpec, evaluateGuards, computeEffectiveConfig } = require('./guard-vm');
+const { PoVRingBuffer } = require('./pov-ring-buffer');
+const { CERT_TYPES, verifyWatcherCertificate } = require('../src/crypto/frost');
+const { canonicalStringify, sha256Hex } = require('../src/core/canonical');
+
+function writePatchCfgUnlEviction(stateDir, evictedPubKeyHex) {
+  const patchPath = path.resolve(stateDir, '..', 'patch.cfg');
+  if (!fs.existsSync(patchPath)) return { updated: false, reason: 'patch_cfg_not_found' };
+  const existing = JSON.parse(fs.readFileSync(patchPath, 'utf8'));
+  const normEvicted = String(evictedPubKeyHex || '').trim().toLowerCase();
+  const prevUnl = Array.isArray(existing.unl) ? existing.unl : [];
+  const nextUnl = prevUnl.filter((k) => String(k).trim().toLowerCase() !== normEvicted);
+  if (nextUnl.length === prevUnl.length) {
+    return { updated: false, reason: 'pubkey_not_in_unl' };
+  }
+  if (nextUnl.length === 0) {
+    return { updated: false, reason: 'refuse_empty_unl' };
+  }
+  const updated = { ...existing, unl: nextUnl };
+  const tmp = `${patchPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(updated, null, 2) + '\n', { mode: 0o664 });
+  fs.renameSync(tmp, patchPath);
+  return { updated: true, prevUnlCount: prevUnl.length, nextUnlCount: nextUnl.length, patchPath };
+}
+
+function stageAtomicPostExecSwap({ stateDir, stagingDir, bundleFileName = 'index.js', bundleBytes, expectedCodeHash, activateAtLcl }) {
+  fs.mkdirSync(stagingDir, { recursive: true, mode: 0o755 });
+  const stagedBundlePath = path.join(stagingDir, `${bundleFileName}.next`);
+  fs.writeFileSync(stagedBundlePath, bundleBytes, { mode: 0o644 });
+
+  // HotPocket POST_EXEC_SCRIPT_NAME ("post_exec.sh") runs atomically right after the consensus round exits
+  const postExecPath = path.join(stateDir, 'post_exec.sh');
+  const targetBundlePath = path.join(stateDir, bundleFileName);
+  const script = [
+    '#!/bin/sh',
+    'set -eu',
+    `# EverWatch deterministic Tier-3 hot-swap scheduled for lcl=${activateAtLcl} sha256=${expectedCodeHash}`,
+    `STAGED=${JSON.stringify(stagedBundlePath)}`,
+    `TARGET=${JSON.stringify(targetBundlePath)}`,
+    'if [ -f "$STAGED" ]; then',
+    '  mv -f "$STAGED" "$TARGET"',
+    'fi',
+    'rm -f "$0"',
+    '',
+  ].join('\n');
+  fs.writeFileSync(postExecPath, script, { mode: 0o755 });
+  return { stagedBundlePath, postExecPath, targetBundlePath };
+}
+
+/**
+ * Universal EverWatch target-application integration agent (`@everwatch/sdk`).
+ *
+ * Embeddable in ANY HotPocket contract or external application to provide:
+ *   1. Deterministic telemetry & invariant probe (`handleProbe`)
+ *   2. Out-of-contract_fs PoV reproducer ring-buffer (`recordRound`, `extractReproducerBundle`)
+ *   3. FROST-verified Tier-1 Guard VM (`beforeRound`), Tier-2 Host Isolation,
+ *      and Tier-3 atomic `post_exec.sh` hot-swap (non-custodial) or verified
+ *      7-day Canary Heir succession (zero-admin vault).
+ */
+class EverWatchTargetAgent {
+  constructor({ manifest, cacheDir = null, stateDir = null, hooks = {} }) {
+    this.manifest = validateManifest(manifest);
+    this.cacheDir = cacheDir ? path.resolve(cacheDir) : null;
+    this.stateDir = stateDir ? path.resolve(stateDir) : null;
+    this.hooks = hooks || {};
+    this.ringBuffer = new PoVRingBuffer({
+      appId: this.manifest.appId,
+      cacheDir: this.cacheDir,
+      capacity: hooks.ringCapacity || 128,
+    });
+  }
+
+  ensureStateBucket(state) {
+    if (!state.everwatch || typeof state.everwatch !== 'object') {
+      state.everwatch = {
+        appId: this.manifest.appId,
+        custodyMode: this.manifest.custodyMode,
+        watcherQuorumPubKeyHex: this.manifest.watcherQuorumPubKeyHex,
+        appliedCertIds: {},
+        activeGuards: {},
+        quarantinedNodes: {},
+        pendingNomadReplacements: [],
+        expectedCodeHash: null,
+        pendingHotSwap: null,
+        canaryHeirProposal: null,
+        certAuditLog: [],
+      };
+    }
+    return state.everwatch;
+  }
+
+  handleProbe(state, runtimeTelemetry = {}) {
+    const ew = this.ensureStateBucket(state);
+    const lclSeqNo = Number(runtimeTelemetry.lclSeqNo ?? state.lastRound ?? 0);
+    const activeGuardsList = Object.values(ew.activeGuards || {}).filter(
+      (g) => lclSeqNo < Number(g.expiresAtLcl)
+    );
+    const effective = computeEffectiveConfig(activeGuardsList, this.manifest, lclSeqNo);
+
+    let invariantReport = runtimeTelemetry.invariantReport || null;
+    if (!invariantReport && typeof this.hooks.evaluateInvariants === 'function') {
+      invariantReport = this.hooks.evaluateInvariants(state, runtimeTelemetry);
+    }
+
+    return {
+      ok: true,
+      type: 'everwatch_probe',
+      appId: this.manifest.appId,
+      version: this.manifest.version,
+      custodyMode: this.manifest.custodyMode,
+      unlFused: this.manifest.unlFused,
+      lclSeqNo,
+      lclHash: runtimeTelemetry.lclHash || null,
+      nodePublicKey: runtimeTelemetry.nodePublicKey || null,
+      stateHash: runtimeTelemetry.stateHash || sha256Hex(canonicalStringify(state)),
+      codeHash: runtimeTelemetry.codeHash || ew.expectedCodeHash || null,
+      cgroupMetrics: runtimeTelemetry.cgroupMetrics || null,
+      invariantReport: invariantReport || { ok: true, violations: [] },
+      activeGuardIds: activeGuardsList.map((g) => g.guardId).sort(),
+      effectiveCaps: effective.effectiveCaps,
+      pausedRoutes: effective.pausedRoutes,
+      quarantinedNodes: { ...ew.quarantinedNodes },
+      pendingHotSwap: ew.pendingHotSwap ? { ...ew.pendingHotSwap } : null,
+      canaryHeirProposal: ew.canaryHeirProposal ? { ...ew.canaryHeirProposal } : null,
+    };
+  }
+
+  /**
+   * Verifies and ingests a threshold-signed EverWatch FROST certificate.
+   * Deterministic with respect to `(cert, state, curLcl, curTimestampMs)`.
+   */
+  async ingestCertificate(cert, state, { curLcl = 0, curTimestampMs = 0, runtimeCtx = null, patchBundleBytes = null } = {}) {
+    const ew = this.ensureStateBucket(state);
+    const ver = verifyWatcherCertificate(cert, this.manifest.watcherQuorumPubKeyHex, this.manifest.appId, {
+      currentLcl: curLcl,
+    });
+    if (!ver.ok) {
+      return { ok: false, error: ver.error };
+    }
+
+    const certId = cert.payload.certId;
+    if (!certId || typeof certId !== 'string') {
+      return { ok: false, error: 'missing_cert_id' };
+    }
+    if (ew.appliedCertIds[certId]) {
+      return { ok: false, error: 'certificate_replay_rejected' };
+    }
+
+    let result;
+    if (cert.certType === CERT_TYPES.GUARD) {
+      const guardSpec = cert.payload.guardSpec;
+      validateGuardSpec(guardSpec, this.manifest);
+      ew.activeGuards[guardSpec.guardId] = {
+        ...guardSpec,
+        certId,
+        digestHex: ver.digestHex,
+      };
+      result = {
+        ok: true,
+        tier: 1,
+        action: 'guard_installed',
+        guardId: guardSpec.guardId,
+        activateAtLcl: guardSpec.activateAtLcl,
+        expiresAtLcl: guardSpec.expiresAtLcl,
+      };
+    } else if (cert.certType === CERT_TYPES.ISOLATE) {
+      const targetPub = String(cert.payload.compromisedPubKeyHex || '').trim().toLowerCase();
+      if (!targetPub) return { ok: false, error: 'missing_compromised_pubkey' };
+      const untilRound = Number(cert.payload.quarantineUntilLcl ?? curLcl + 500);
+      ew.quarantinedNodes[targetPub] = {
+        untilRound,
+        reason: cert.payload.reason || 'byzantine_divergence',
+        certId,
+        isolatedAtLcl: curLcl,
+      };
+
+      let peerSevered = false;
+      if (cert.payload.peerEndpoint && runtimeCtx && typeof runtimeCtx.updatePeers === 'function') {
+        await runtimeCtx.updatePeers([], [cert.payload.peerEndpoint]);
+        peerSevered = true;
+      }
+
+      let unlPatchResult = { updated: false, reason: this.manifest.unlFused ? 'unl_fused' : 'no_state_dir' };
+      if (!this.manifest.unlFused && this.stateDir && cert.payload.evictFromUnl !== false) {
+        unlPatchResult = writePatchCfgUnlEviction(this.stateDir, targetPub);
+      }
+
+      const nomadIntent = {
+        type: 'nomad_replace_host',
+        certId,
+        evictedPubKeyHex: targetPub,
+        peerEndpoint: cert.payload.peerEndpoint || null,
+        reason: cert.payload.reason || 'byzantine_divergence',
+        triggerFrostRekey: Boolean(cert.payload.triggerFrostRekey ?? true),
+        scheduledAtLcl: curLcl,
+      };
+      ew.pendingNomadReplacements.push(nomadIntent);
+      if (typeof this.hooks.onIsolateNode === 'function') {
+        await this.hooks.onIsolateNode(nomadIntent, state);
+      }
+
+      result = {
+        ok: true,
+        tier: 2,
+        action: 'node_isolated',
+        compromisedPubKeyHex: targetPub,
+        untilRound,
+        peerSevered,
+        unlPatchResult,
+        nomadIntent,
+      };
+    } else if (cert.certType === CERT_TYPES.PATCH) {
+      const v = cert.payload.verification || {};
+      if (Number(v.gatesPassed) !== 4) {
+        return { ok: false, error: 'patch_missing_4gate_verification' };
+      }
+      if (Number(v.quorumMatchingWatchers) < this.manifest.minPatchWatchers) {
+        return { ok: false, error: 'insufficient_patch_verification_quorum' };
+      }
+      const patchedCodeHash = String(cert.payload.patchedCodeHash || '').toLowerCase();
+      if (!/^[0-9a-f]{64}$/.test(patchedCodeHash)) {
+        return { ok: false, error: 'invalid_patched_code_hash' };
+      }
+
+      if (this.manifest.custodyMode === 'non_custodial') {
+        const activateAtLcl = Number(cert.payload.activateAtLcl ?? curLcl + 1);
+        ew.pendingHotSwap = {
+          certId,
+          patchId: cert.payload.patchId,
+          patchedCodeHash,
+          activateAtLcl,
+          postPoVStateHash: v.postPoVStateHash,
+          postShadowStateHash: v.postShadowStateHash,
+          status: 'scheduled',
+        };
+        let staged = null;
+        if (this.stateDir && patchBundleBytes) {
+          const actualHash = sha256Hex(patchBundleBytes);
+          if (cert.payload.bundleSha256 && actualHash !== cert.payload.bundleSha256) {
+            return { ok: false, error: 'patch_bundle_sha256_mismatch' };
+          }
+          const stagingDir = this.cacheDir ? path.join(this.cacheDir, 'patch-staging') : path.resolve(this.stateDir, '..', 'patch-staging');
+          staged = stageAtomicPostExecSwap({
+            stateDir: this.stateDir,
+            stagingDir,
+            bundleFileName: cert.payload.bundleFileName || 'index.js',
+            bundleBytes: patchBundleBytes,
+            expectedCodeHash: patchedCodeHash,
+            activateAtLcl,
+          });
+        }
+        ew.expectedCodeHash = patchedCodeHash;
+        ew.pendingHotSwap.status = staged ? 'post_exec_staged' : 'approved_ready';
+        if (typeof this.hooks.onHotSwapPatch === 'function') {
+          await this.hooks.onHotSwapPatch(ew.pendingHotSwap, state);
+        }
+        result = {
+          ok: true,
+          tier: 3,
+          action: 'hot_swap_scheduled',
+          custodyMode: 'non_custodial',
+          patchId: cert.payload.patchId,
+          patchedCodeHash,
+          activateAtLcl,
+          staged,
+        };
+      } else {
+        // zero_admin_vault: NEVER rewrite live vault binary directly; stage verified 7-day opt-out Canary Heir succession
+        const noticeWindowMs = Number(this.manifest.heirNoticeWindowMs);
+        const proposal = {
+          certId,
+          patchId: cert.payload.patchId,
+          heirClusterId: cert.payload.canaryClusterId || `${this.manifest.appId}-canary-${cert.payload.patchId}`,
+          heirVaultAddresses: cert.payload.canaryVaultAddresses || {},
+          patchedCodeHash,
+          verificationProof: {
+            gatesPassed: v.gatesPassed,
+            quorumMatchingWatchers: v.quorumMatchingWatchers,
+            postPoVStateHash: v.postPoVStateHash,
+            postShadowStateHash: v.postShadowStateHash,
+          },
+          proposedAtLcl: curLcl,
+          proposedAtMs: Number(curTimestampMs),
+          effectiveAtMs: Number(curTimestampMs) + noticeWindowMs,
+          noticeWindowMs,
+          status: 'notice_period',
+        };
+        ew.canaryHeirProposal = proposal;
+        if (typeof this.hooks.onProposeVerifiedHeir === 'function') {
+          await this.hooks.onProposeVerifiedHeir(proposal, state);
+        }
+        result = {
+          ok: true,
+          tier: 3,
+          action: 'canary_heir_proposed',
+          custodyMode: 'zero_admin_vault',
+          proposal,
+        };
+      }
+    } else {
+      return { ok: false, error: `unhandled_cert_type:${cert.certType}` };
+    }
+
+    ew.appliedCertIds[certId] = {
+      certType: cert.certType,
+      appliedAtLcl: curLcl,
+      digestHex: ver.digestHex,
+    };
+    ew.certAuditLog.push({
+      certId,
+      certType: cert.certType,
+      appliedAtLcl: curLcl,
+      action: result.action,
+    });
+    if (ew.certAuditLog.length > 200) ew.certAuditLog.shift();
+
+    return result;
+  }
+
+  /**
+   * Deterministic pre-round hook: prunes expired guards/quarantines, evaluates Tier-1 Guard VM
+   * on all inputs, and returns allowed inputs + tightened monotonic configuration.
+   */
+  beforeRound({ state, userInputs = [], nplObservations = [], lclSeqNo = 0 }) {
+    const ew = this.ensureStateBucket(state);
+
+    // Expire completed guards deterministically by lclSeqNo
+    for (const [gid, g] of Object.entries({ ...ew.activeGuards })) {
+      if (Number(lclSeqNo) >= Number(g.expiresAtLcl)) {
+        delete ew.activeGuards[gid];
+      }
+    }
+    // Expire completed node quarantines deterministically
+    for (const [pk, q] of Object.entries({ ...ew.quarantinedNodes })) {
+      if (Number(lclSeqNo) >= Number(q.untilRound)) {
+        delete ew.quarantinedNodes[pk];
+      }
+    }
+
+    const activeGuards = Object.values(ew.activeGuards);
+    const { effectiveCaps, pausedRoutes, quarantinedActors } = computeEffectiveConfig(
+      activeGuards,
+      this.manifest,
+      Number(lclSeqNo)
+    );
+
+    const allowedInputs = [];
+    const rejections = [];
+    const stateSummary = {
+      quarantinedNodeCount: Object.keys(ew.quarantinedNodes).length,
+      activeGuardCount: activeGuards.length,
+    };
+
+    for (const inp of userInputs) {
+      const verdict = evaluateGuards({
+        activeGuards,
+        manifest: this.manifest,
+        input: inp,
+        stateSummary,
+        lclSeqNo: Number(lclSeqNo),
+      });
+      if (verdict.allowed) {
+        allowedInputs.push(inp);
+      } else {
+        rejections.push({
+          input: inp,
+          rejectedBy: verdict.rejectedBy,
+          reason: verdict.rejectReason,
+        });
+      }
+    }
+
+    // Filter out NPL observations from quarantined nodes
+    const filteredObservations = (nplObservations || []).filter((obs) => {
+      const sender = obs && obs.senderPubKey ? String(obs.senderPubKey).trim().toLowerCase() : null;
+      return !sender || !ew.quarantinedNodes[sender];
+    });
+
+    return {
+      allowedInputs,
+      filteredObservations,
+      rejections,
+      effectiveCaps,
+      pausedRoutes,
+      quarantinedActors,
+      quarantinedNodes: Object.keys(ew.quarantinedNodes).sort(),
+    };
+  }
+
+  recordRound(roundData) {
+    return this.ringBuffer.recordRound(roundData);
+  }
+
+  extractReproducerBundle(lclSeqNo, violatedInvariant, opts) {
+    return this.ringBuffer.extractReproducerBundle(lclSeqNo, violatedInvariant, opts);
+  }
+}
+
+module.exports = {
+  EverWatchTargetAgent,
+  writePatchCfgUnlEviction,
+  stageAtomicPostExecSwap,
+};

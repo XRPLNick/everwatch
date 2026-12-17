@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.local-cluster/
+*.secret.json
+.everwatch-*
+*.log
+.DS_Store

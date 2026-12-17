@@ -1,0 +1,16 @@
+{
+  "clusterId": "everwatch-mainnet-sentinel-01",
+  "quorumMin": 5,
+  "quorumMax": 7,
+  "maxPerSubnet": 1,
+  "maxPerAsn": 1,
+  "maxPerDomain": 1,
+  "sandboxMode": "local_permission",
+  "sandboxTimeoutMs": 5000,
+  "sandboxMaxMemoryMb": 256,
+  "defaultGuardTtlRounds": 300,
+  "blameStrikeQuarantineThreshold": 2,
+  "watcherQuarantineRounds": 50,
+  "nplTimeoutMs": 4000,
+  "targets": []
+}
