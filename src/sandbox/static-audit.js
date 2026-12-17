@@ -1,5 +1,7 @@
 'use strict';
 
+const { auditCandidateWasmBinary, normalizeWasmBytes } = require('../wasm/wasm-audit');
+
 /**
  * Gate 1 — Deterministic Lexical/AST Security & Consensus-Determinism Static Audit.
  *
@@ -210,6 +212,33 @@ function auditCandidatePatch({
         code: 'protected_path_modified',
         detail: `Patch attempts to modify protected path "${relPath}"`,
       });
+      continue;
+    }
+
+    if (relPath.toLowerCase().endsWith('.wasm')) {
+      const wasmBytes = normalizeWasmBytes(content);
+      if (!wasmBytes) {
+        violations.push({
+          file: relPath,
+          code: 'invalid_wasm_patch_content',
+          detail: `Wasm patch file "${relPath}" must be Buffer, Uint8Array, base64 string, or { encoding: 'base64', data }`,
+        });
+        continue;
+      }
+      totalBytes += wasmBytes.length;
+      const wasmAudit = auditCandidateWasmBinary(wasmBytes, {
+        maxBytes: maxPatchBytes,
+        fileLabel: relPath,
+      });
+      if (!wasmAudit.ok) {
+        for (const v of wasmAudit.violations) {
+          violations.push({
+            file: relPath,
+            code: v.code,
+            detail: v.detail,
+          });
+        }
+      }
       continue;
     }
 

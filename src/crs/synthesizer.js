@@ -1,6 +1,7 @@
 'use strict';
 
 const { sha256Hex, canonicalStringify } = require('../core/canonical');
+const { compileGuardSpecToWasm, compileSwapKernelWasm } = require('../wasm');
 
 /**
  * Produces a lightweight deterministic unified diff string for auditability.
@@ -257,6 +258,56 @@ class DeterministicAstSynthesizer {
       patchFiles,
       unifiedDiff: diffs.join('\n'),
       rationale: `Deterministic AST repair (${strategy}) addressing ${cat} from PoV ${reproducerBundle.bundleId}`,
+    };
+  }
+
+  /**
+   * Synthesizes a Tier-1 Guard spec AND compiles it into a deterministic, fuel-metered
+   * WebAssembly binary (`guard.wasm`) ready for FROST co-signing inside `GUARD_CERT`.
+   */
+  synthesizeWasmGuard({ reproducerBundle, manifest, currentLcl = 0, maxFuel = 2000 }) {
+    const guardSpec = this.synthesizeTier1Guard({ reproducerBundle, manifest, currentLcl });
+    const compiled = compileGuardSpecToWasm(guardSpec, manifest, { maxFuel });
+    return {
+      ok: true,
+      engine: `${this.engineName}_wasm`,
+      guardSpec,
+      wasmBytes: compiled.wasmBytes,
+      wasmGuardBase64: compiled.wasmBase64,
+      wasmGuardSha256: compiled.sha256,
+      outflowCapBps: compiled.outflowCapBps,
+      pausedRouteMask: compiled.pausedRouteMask,
+    };
+  }
+
+  /**
+   * Synthesizes a deterministic patched WebAssembly Tier-3 execution kernel (`kernel.wasm`)
+   * addressing negative-amount / solvency vulnerabilities for zero-downtime `post_exec.sh` hot-swap.
+   */
+  synthesizeWasmKernelPatch({ reproducerBundle, bundleFileName = 'kernel.wasm', maxFuel = 2000 }) {
+    const cat = reproducerBundle.faultCategory || reproducerBundle.violatedInvariant || 'solvency_violation';
+    const compiled = compileSwapKernelWasm({ patched: true, maxFuel });
+    const patchFiles = {
+      [bundleFileName]: compiled.wasmBytes,
+    };
+    const patchId = `patch-wasm-${sha256Hex(canonicalStringify({
+      bundleId: reproducerBundle.bundleId,
+      bundleFileName,
+      wasmSha256: compiled.sha256,
+    })).slice(0, 12)}`;
+
+    return {
+      ok: true,
+      engine: `${this.engineName}_wasm_kernel`,
+      patchId,
+      strategy: 'compile_deterministic_wasm_v2_solvency_kernel',
+      bundleFileName,
+      wasmBytes: compiled.wasmBytes,
+      bundleBase64: compiled.wasmBase64,
+      bundleSha256: compiled.sha256,
+      kernelVersion: compiled.version,
+      patchFiles,
+      rationale: `Compiled deterministic Wasm v2 swap kernel (sha256=${compiled.sha256.slice(0, 16)}) addressing ${cat}`,
     };
   }
 }

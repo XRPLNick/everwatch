@@ -7,6 +7,7 @@ const { validateGuardSpec, evaluateGuards, computeEffectiveConfig } = require('.
 const { PoVRingBuffer } = require('./pov-ring-buffer');
 const { CERT_TYPES, verifyWatcherCertificate } = require('../src/crypto/frost');
 const { canonicalStringify, sha256Hex } = require('../src/core/canonical');
+const { auditCandidateWasmBinary, instantiateDeterministicWasm, hashActorIdI32, computeRouteBit } = require('../src/wasm');
 
 function writePatchCfgUnlEviction(stateDir, evictedPubKeyHex) {
   const patchPath = path.resolve(stateDir, '..', 'patch.cfg');
@@ -43,9 +44,12 @@ function stageAtomicPostExecSwap({ stateDir, stagingDir, bundleFileName = 'index
     `STAGED=${JSON.stringify(stagedBundlePath)}`,
     `TARGET=${JSON.stringify(targetBundlePath)}`,
     'if [ -f "$STAGED" ]; then',
-    '  mv -f "$STAGED" "$TARGET"',
+    '  cp -f "$STAGED" "$TARGET"',
+    '  rm -f "$STAGED"',
     'fi',
-    'rm -f "$0"',
+    'if [ ! -f "../patch.cfg" ]; then',
+    '  rm -f "$0"',
+    'fi',
     '',
   ].join('\n');
   fs.writeFileSync(postExecPath, script, { mode: 0o755 });
@@ -73,6 +77,19 @@ class EverWatchTargetAgent {
       cacheDir: this.cacheDir,
       capacity: hooks.ringCapacity || 128,
     });
+    this._wasmGuardCache = new Map();
+  }
+
+  _getWasmGuardHandle(guardEntry) {
+    if (!guardEntry || !guardEntry.wasmGuardBase64) return null;
+    const key = guardEntry.wasmGuardSha256 || sha256Hex(Buffer.from(guardEntry.wasmGuardBase64, 'base64'));
+    if (this._wasmGuardCache.has(key)) {
+      return this._wasmGuardCache.get(key);
+    }
+    const bytes = Buffer.from(guardEntry.wasmGuardBase64, 'base64');
+    const handle = instantiateDeterministicWasm(bytes, { fuelLimit: Number(guardEntry.maxOps || 2000), audit: true });
+    this._wasmGuardCache.set(key, handle);
+    return handle;
   }
 
   ensureStateBucket(state) {
@@ -155,10 +172,31 @@ class EverWatchTargetAgent {
     if (cert.certType === CERT_TYPES.GUARD) {
       const guardSpec = cert.payload.guardSpec;
       validateGuardSpec(guardSpec, this.manifest);
+
+      let wasmGuardBase64 = null;
+      let wasmGuardSha256 = null;
+      if (cert.payload.wasmGuardBase64) {
+        const wasmBytes = Buffer.from(String(cert.payload.wasmGuardBase64), 'base64');
+        const actualWasmSha = sha256Hex(wasmBytes);
+        if (cert.payload.wasmGuardSha256 && actualWasmSha !== String(cert.payload.wasmGuardSha256).toLowerCase()) {
+          return { ok: false, error: 'wasm_guard_sha256_mismatch' };
+        }
+        const audit = auditCandidateWasmBinary(wasmBytes, { fileLabel: `${guardSpec.guardId}.wasm` });
+        if (!audit.ok) {
+          return {
+            ok: false,
+            error: `wasm_guard_audit_failed:${audit.violations.map((v) => v.code).join(',')}`,
+          };
+        }
+        wasmGuardBase64 = String(cert.payload.wasmGuardBase64);
+        wasmGuardSha256 = actualWasmSha;
+      }
+
       ew.activeGuards[guardSpec.guardId] = {
         ...guardSpec,
         certId,
         digestHex: ver.digestHex,
+        ...(wasmGuardBase64 ? { wasmGuardBase64, wasmGuardSha256 } : {}),
       };
       result = {
         ok: true,
@@ -167,6 +205,7 @@ class EverWatchTargetAgent {
         guardId: guardSpec.guardId,
         activateAtLcl: guardSpec.activateAtLcl,
         expiresAtLcl: guardSpec.expiresAtLcl,
+        wasmGuardSha256,
       };
     } else if (cert.certType === CERT_TYPES.ISOLATE) {
       const targetPub = String(cert.payload.compromisedPubKeyHex || '').trim().toLowerCase();
@@ -239,17 +278,32 @@ class EverWatchTargetAgent {
           status: 'scheduled',
         };
         let staged = null;
-        if (this.stateDir && patchBundleBytes) {
-          const actualHash = sha256Hex(patchBundleBytes);
-          if (cert.payload.bundleSha256 && actualHash !== cert.payload.bundleSha256) {
+        const bundleFileName = cert.payload.bundleFileName || 'index.js';
+        const resolvedBundleBytes = patchBundleBytes
+          ? Buffer.from(patchBundleBytes)
+          : cert.payload.bundleBase64
+            ? Buffer.from(String(cert.payload.bundleBase64), 'base64')
+            : null;
+        if (this.stateDir && resolvedBundleBytes) {
+          const actualHash = sha256Hex(resolvedBundleBytes);
+          if (cert.payload.bundleSha256 && actualHash !== String(cert.payload.bundleSha256).toLowerCase()) {
             return { ok: false, error: 'patch_bundle_sha256_mismatch' };
+          }
+          if (bundleFileName.endsWith('.wasm')) {
+            const wasmAudit = auditCandidateWasmBinary(resolvedBundleBytes, { fileLabel: bundleFileName });
+            if (!wasmAudit.ok) {
+              return {
+                ok: false,
+                error: `patch_wasm_audit_failed:${wasmAudit.violations.map((x) => x.code).join(',')}`,
+              };
+            }
           }
           const stagingDir = this.cacheDir ? path.join(this.cacheDir, 'patch-staging') : path.resolve(this.stateDir, '..', 'patch-staging');
           staged = stageAtomicPostExecSwap({
             stateDir: this.stateDir,
             stagingDir,
-            bundleFileName: cert.payload.bundleFileName || 'index.js',
-            bundleBytes: patchBundleBytes,
+            bundleFileName,
+            bundleBytes: resolvedBundleBytes,
             expectedCodeHash: patchedCodeHash,
             activateAtLcl,
           });
@@ -356,7 +410,66 @@ class EverWatchTargetAgent {
       activeGuardCount: activeGuards.length,
     };
 
+    const sortedActiveGuards = [...activeGuards].sort((a, b) => (a.guardId < b.guardId ? -1 : a.guardId > b.guardId ? 1 : 0));
+
     for (const inp of userInputs) {
+      // 1. Evaluate compiled deterministic WebAssembly Tier-1 Guards (fail-closed)
+      let wasmRejection = null;
+      for (const g of sortedActiveGuards) {
+        if (!g.wasmGuardBase64) continue;
+        if (Number(lclSeqNo) < Number(g.activateAtLcl) || Number(lclSeqNo) >= Number(g.expiresAtLcl)) continue;
+        try {
+          const handle = this._getWasmGuardHandle(g);
+          const toI64 = (v, fallback) => {
+            if (v === undefined || v === null) return fallback;
+            try { return BigInt(String(v).trim()); } catch { return fallback; }
+          };
+          const toI32 = (v, fallback) => {
+            if (v === undefined || v === null) return fallback;
+            const n = Number(v);
+            return Number.isFinite(n) ? (n | 0) : fallback;
+          };
+          const amountIn = toI64(inp && inp.amountIn, 1n);
+          const minAmountOut = toI64(inp && inp.minAmountOut, 0n);
+          const routeStr = inp && (inp.route || inp.pair || inp.chain);
+          const routeBit = computeRouteBit(routeStr, this.manifest);
+          const actorStr = inp && (inp.actor || inp.trader || inp.peer || inp.sender || inp.from);
+          const actorHash = hashActorIdI32(actorStr);
+          const confirmations = toI32(inp && inp.confirmations, 100);
+          const packetCount = toI32(inp && (inp.packetCount ?? inp.channelsRequested), 1);
+
+          const call = handle.callExport(
+            'evaluate_guard',
+            [amountIn, minAmountOut, routeBit, actorHash, confirmations, packetCount],
+            Number(g.maxOps || 2000)
+          );
+          if (!call.ok || call.result === 0) {
+            wasmRejection = {
+              input: inp,
+              rejectedBy: `${g.guardId}:wasm`,
+              reason: call.ok ? 'everwatch_tier1_wasm_guard_rejected' : `everwatch_tier1_wasm_trap:${call.error}`,
+              wasmGuardSha256: g.wasmGuardSha256,
+              fuelUsed: call.fuelUsed,
+            };
+            break;
+          }
+        } catch (err) {
+          wasmRejection = {
+            input: inp,
+            rejectedBy: `${g.guardId}:wasm`,
+            reason: `everwatch_tier1_wasm_fail_closed:${err.message}`,
+            wasmGuardSha256: g.wasmGuardSha256,
+          };
+          break;
+        }
+      }
+
+      if (wasmRejection) {
+        rejections.push(wasmRejection);
+        continue;
+      }
+
+      // 2. Evaluate monotonic AST Guard VM
       const verdict = evaluateGuards({
         activeGuards,
         manifest: this.manifest,

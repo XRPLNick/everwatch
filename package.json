@@ -1,6 +1,6 @@
 {
   "name": "everwatch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Decentralized real-time active cyber-defense and autonomous self-healing BFT watcher network on Evernode & HotPocket",
   "type": "commonjs",
   "main": "src/index.js",
@@ -17,14 +17,16 @@
     "demo": "node sim/demo.js",
     "build": "node scripts/build-contract.js",
     "build:sashimono": "node deploy/sashimono-bundle.js --verify-unzip",
+    "deploy:local": "node deploy/local/run-live-self-healing.js",
+    "deploy:local:down": "node deploy/local/run-live-self-healing.js --down",
     "cli": "node cli/everwatch.js"
   },
   "dependencies": {
     "@noble/curves": "^2.4.0",
+    "hotpocket-js-client": "0.5.7",
     "hotpocket-nodejs-contract": "0.7.4"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0",
-    "hotpocket-js-client": "0.5.7"
+    "esbuild": "^0.25.0"
   }
 }

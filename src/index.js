@@ -5,6 +5,9 @@ const watcherState = require('./core/watcher-state');
 const frost = require('./crypto/frost');
 const quorumGuard = require('./bridge/quorum-guard');
 const nplBroker = require('./bridge/npl-broker');
+const liveNplFrost = require('./bridge/live-npl-frost');
+const liveHpwsBridge = require('./bridge/live-hpws-bridge');
+const wasm = require('./wasm');
 const staticAudit = require('./sandbox/static-audit');
 const verifier = require('./sandbox/verifier');
 const evernodeLeaseRunner = require('./sandbox/evernode-lease-runner');
@@ -26,6 +29,9 @@ module.exports = {
   frost,
   quorumGuard,
   nplBroker,
+  liveNplFrost,
+  liveHpwsBridge,
+  wasm,
   staticAudit,
   verifier,
   evernodeLeaseRunner,

@@ -155,6 +155,8 @@ function processWatcherRound(prevState, {
       invariantId: body.invariantId || null,
       faultCategory: body.faultCategory || null,
       guardSpec: body.guardSpec || null,
+      ...(body.wasmGuardSha256 ? { wasmGuardSha256: String(body.wasmGuardSha256).toLowerCase() } : {}),
+      ...(body.wasmGuardBase64 ? { wasmGuardBase64: String(body.wasmGuardBase64) } : {}),
     };
     const digest = sha256Hex(canonicalStringify(canonicalObs));
     if (state.confirmedObservationDigests[digest]) continue;
@@ -237,6 +239,8 @@ function processWatcherRound(prevState, {
             appId: obs.appId,
             incidentId,
             guardSpec: obs.guardSpec,
+            ...(obs.wasmGuardSha256 ? { wasmGuardSha256: obs.wasmGuardSha256 } : {}),
+            ...(obs.wasmGuardBase64 ? { wasmGuardBase64: obs.wasmGuardBase64 } : {}),
             issuedAtLcl: Number(lclSeqNo),
             expiresAtLcl: Number(obs.guardSpec.expiresAtLcl),
           };
@@ -278,6 +282,7 @@ function processWatcherRound(prevState, {
       engine: body.engine || 'unknown',
       patchedCodeHash: String(body.patchedCodeHash || '').toLowerCase(),
       bundleSha256: body.bundleSha256 ? String(body.bundleSha256).toLowerCase() : null,
+      ...(body.bundleBase64 ? { bundleBase64: String(body.bundleBase64) } : {}),
       bundleFileName: body.bundleFileName || 'index.js',
       activateAtLcl: Number(body.activateAtLcl ?? Number(lclSeqNo) + 2),
       canaryClusterId: body.canaryClusterId || null,
@@ -385,6 +390,7 @@ function processWatcherRound(prevState, {
         incidentId: prop.incidentId,
         patchedCodeHash: ref.patchedCodeHash,
         bundleSha256: prop.bundleSha256,
+        ...(prop.bundleBase64 ? { bundleBase64: prop.bundleBase64 } : {}),
         bundleFileName: prop.bundleFileName,
         activateAtLcl: Math.max(Number(prop.activateAtLcl), Number(lclSeqNo) + 1),
         canaryClusterId: prop.canaryClusterId,

@@ -95,7 +95,7 @@ function domainHash(domainTag, payloadObj) {
  * - all `.js` / `.cjs` / `.mjs` / `.json` source files under a directory
  *   (excluding node_modules and hidden directories).
  */
-function computeCodeHash(targetPath, { extensions = ['.js', '.cjs', '.mjs'] } = {}) {
+function computeCodeHash(targetPath, { extensions = ['.js', '.cjs', '.mjs', '.wasm'] } = {}) {
   const stat = fs.statSync(targetPath);
   if (stat.isFile()) {
     const h = crypto.createHash('sha256');

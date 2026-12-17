@@ -6,6 +6,7 @@ const { ed25519 } = require('@noble/curves/ed25519.js');
 const { canonicalStringify, computeCodeHash, sha256Hex } = require('./core/canonical');
 const { createInitialWatcherState, processWatcherRound } = require('./core/watcher-state');
 const { NplBroker } = require('./bridge/npl-broker');
+const { EverWatchLiveHpwsBridge } = require('./bridge/live-hpws-bridge');
 
 const ROUND_WATCHDOG_MS = 240_000;
 const READ_QUERY_TYPES = new Set(['status', 'targets', 'incidents', 'patches', 'certificates', 'sync_peers']);
@@ -262,6 +263,7 @@ async function runHotPocketRound(ctx, {
   // Readonly request: zero NPL traffic, zero state mutations
   if (ctx.readonly) {
     const state = loadStateOrInit(stateFile, config);
+    const readonlyExtra = { ...statusExtra, lclSeqNo: statusExtra.lclSeqNo || Number(state.lastRound || 0) };
     for (const { user, msg } of parsedByUser) {
       const qType = msg.type || msg.query;
       if (qType === 'sync_peers') {
@@ -272,7 +274,7 @@ async function runHotPocketRound(ctx, {
         await user.send(Buffer.from(JSON.stringify({ ok: !ps.error, type: 'sync_peers', ...ps }), 'utf8'));
         continue;
       }
-      await user.send(Buffer.from(JSON.stringify(handleReadRequest(state, msg, codeHash, statusExtra)), 'utf8'));
+      await user.send(Buffer.from(JSON.stringify(handleReadRequest(state, msg, codeHash, readonlyExtra)), 'utf8'));
     }
     return { readonly: true, state };
   }
@@ -389,6 +391,9 @@ async function runHotPocketRound(ctx, {
     const prep = await bridge.prepareRound(ctx, broker, preState, config);
     nplObservations = prep.nplObservations || broker.collectSorted();
     frostBlamedWatchers = prep.frostBlamedWatchers || [];
+    if (prep.agreedGroupPubKeyHex && !preState.watcherGroupPubKeyHex) {
+      preState.watcherGroupPubKeyHex = prep.agreedGroupPubKeyHex;
+    }
   } else {
     nplObservations = broker.collectSorted();
   }
@@ -412,12 +417,20 @@ async function runHotPocketRound(ctx, {
     signedCertificates = await bridge.signCertificates(ctx, broker, res.certIntents, res.state, config);
     for (const c of signedCertificates) {
       if (c && c.certificate) {
+        const p = c.certificate.payload || {};
         res.state.mintedCertificates.push({
-          certId: c.certificate.payload.certId,
+          certId: p.certId,
           certType: c.certificate.certType,
-          appId: c.certificate.payload.appId,
+          appId: p.appId,
           digestHex: c.certificate.digestHex,
+          signatureHex: c.certificate.signatureHex,
+          groupPubKeyHex: c.certificate.groupPubKeyHex,
+          signerIds: c.certificate.signerIds,
           lclSeqNo: Number(ctx.lclSeqNo || 0),
+          ...(p.wasmGuardSha256 ? { wasmGuardSha256: p.wasmGuardSha256 } : {}),
+          ...(p.bundleSha256 ? { bundleSha256: p.bundleSha256 } : {}),
+          ...(p.patchedCodeHash ? { patchedCodeHash: p.patchedCodeHash } : {}),
+          ...(p.verification ? { verification: p.verification } : {}),
         });
       }
     }
@@ -453,6 +466,11 @@ async function startHotPocketContract() {
   const { config } = loadEverWatchConfig(__dirname);
   const stateDir = process.cwd();
   const { keyDir, cacheDir } = resolveRuntimeDirs(stateDir);
+  const logger = (msg) => console.log(`[everwatch] ${msg}`);
+
+  const bridge = config && config.liveBridge && config.liveBridge.enabled
+    ? new EverWatchLiveHpwsBridge({ keyDir, cacheDir, config, logger })
+    : null;
 
   const handler = async (ctx) => {
     const watchdog = setTimeout(() => {
@@ -467,7 +485,8 @@ async function startHotPocketContract() {
         cacheDir,
         srcDir: __dirname,
         config,
-        logger: (msg) => console.log(`[everwatch] ${msg}`),
+        bridge,
+        logger,
       });
     } finally {
       clearTimeout(watchdog);

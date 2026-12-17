@@ -55,13 +55,27 @@ class NplBroker {
     this.members = this._extractMembers(ctx);
     this.memberSet = new Set(this.members);
     this.received = new Map();
+    this.rawListeners = new Set();
     this.seq = 0;
 
     if (ctx && !ctx.readonly && ctx.unl && typeof ctx.unl.onMessage === 'function') {
       ctx.unl.onMessage((node, rawMsg) => {
-        this._handleIncoming(node && node.publicKey ? String(node.publicKey).toLowerCase() : null, rawMsg);
+        const sender = node && node.publicKey ? String(node.publicKey).trim().toLowerCase() : null;
+        this._handleIncoming(sender, rawMsg);
+        for (const fn of this.rawListeners) {
+          try {
+            fn(sender, rawMsg);
+          } catch {
+            // isolate listener errors
+          }
+        }
       });
     }
+  }
+
+  addRawListener(fn) {
+    if (typeof fn === 'function') this.rawListeners.add(fn);
+    return () => this.rawListeners.delete(fn);
   }
 
   _extractMembers(ctx) {

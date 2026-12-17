@@ -27,10 +27,45 @@ function readOriginalFilesMap(workspaceDir, patchFilePaths) {
     const clean = String(rel).replace(/\\/g, '/').replace(/^\/+/, '');
     const full = path.resolve(workspaceDir, clean);
     if (full.startsWith(path.resolve(workspaceDir)) && fs.existsSync(full) && fs.statSync(full).isFile()) {
-      out[clean] = fs.readFileSync(full, 'utf8');
+      out[clean] = clean.toLowerCase().endsWith('.wasm')
+        ? fs.readFileSync(full)
+        : fs.readFileSync(full, 'utf8');
     }
   }
   return out;
+}
+
+function getNodePermissionFlag() {
+  const major = Number(String(process.versions.node || '20').split('.')[0]);
+  return major >= 22 ? '--permission' : '--experimental-permission';
+}
+
+function writePatchFileContent(dest, rel, content) {
+  if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
+    fs.writeFileSync(dest, Buffer.from(content));
+    return;
+  }
+  if (content && typeof content === 'object' && content.encoding === 'base64' && typeof content.data === 'string') {
+    fs.writeFileSync(dest, Buffer.from(content.data, 'base64'));
+    return;
+  }
+  if (String(rel).toLowerCase().endsWith('.wasm') && typeof content === 'string') {
+    fs.writeFileSync(dest, Buffer.from(content, 'base64'));
+    return;
+  }
+  fs.writeFileSync(dest, String(content ?? ''), 'utf8');
+}
+
+function resolveRunnerWorkerSourcePath() {
+  const candidates = [
+    path.join(__dirname, 'runner-worker.js'),
+    path.join(__dirname, 'sandbox', 'runner-worker.js'),
+    path.join(process.cwd(), 'runner-worker.js'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  throw new Error(`runner-worker.js not found in ${candidates.join(', ')}`);
 }
 
 /**
@@ -110,12 +145,14 @@ function verifyCandidatePatchInSandbox({
         };
       }
       fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.writeFileSync(dest, content, 'utf8');
+      writePatchFileContent(dest, cleanRel, content);
     }
 
     const patchedCodeHash = computeCodeHash(patchedDir);
-    const workerScriptPath = fs.realpathSync(path.join(__dirname, 'runner-worker.js'));
-    const workerDirReal = fs.realpathSync(__dirname);
+    // Copy standalone zero-dep worker directly into sandboxReal so --allow-fs-read never
+    // needs access to HotPocket's FUSE contract_fs/mnt directory!
+    const workerScriptPath = path.join(sandboxReal, 'runner-worker.js');
+    fs.copyFileSync(resolveRunnerWorkerSourcePath(), workerScriptPath);
     const scratchReal = fs.realpathSync(scratchDir);
     const outputPath = path.join(scratchReal, 'result.json');
     const specPath = path.join(sandboxReal, 'spec.json');
@@ -131,10 +168,10 @@ function verifyCandidatePatchInSandbox({
     };
     fs.writeFileSync(specPath, JSON.stringify(spec), 'utf8');
 
+    const permissionFlag = getNodePermissionFlag();
     const childArgs = [
-      '--permission',
+      permissionFlag,
       `--allow-fs-read=${sandboxReal}`,
-      `--allow-fs-read=${workerDirReal}`,
       `--allow-fs-write=${scratchReal}`,
       `--max-old-space-size=${Math.max(64, Number(maxMemoryMb || 256))}`,
       workerScriptPath,

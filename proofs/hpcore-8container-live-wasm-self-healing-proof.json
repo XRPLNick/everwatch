@@ -1,0 +1,442 @@
+{
+  "schemaVersion": "everwatch-live-proof-v0.2.0",
+  "startedAt": "2026-12-17T22:52:55.088Z",
+  "completedAt": "2026-12-17T22:55:12.506Z",
+  "runtime": "podman",
+  "sashimonoImage": "docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20",
+  "hpcoreVersion": "0.6.4",
+  "containerNodeVersion": "v20.4.0",
+  "clusters": {
+    "watchers": {
+      "count": 5,
+      "quorumMin": 4,
+      "thresholdPct": 80,
+      "frostCurve": "ed25519_FROST (RFC 9591)",
+      "watcherGroupPubKeyHex": "7fc9892c4c76174d5c6d8df02ec3385b7b78345dacac20b2f6eb8b03429724be",
+      "nodes": [
+        {
+          "containerName": "ew-watcher-1",
+          "publicKey": "ed4bd4e2c0f2c0c4d9e519b9c9fe45dbc26f1732d01e5976781b9933ab33b5803b",
+          "hostPort": 27081
+        },
+        {
+          "containerName": "ew-watcher-2",
+          "publicKey": "ed6551c7458c8f22fe076de889918de25d4cb9b10f071344790a12d7514c48eb4f",
+          "hostPort": 27082
+        },
+        {
+          "containerName": "ew-watcher-3",
+          "publicKey": "edd9aceb0a24a1fa8bea125a66df530947d9179436880942a639d7e739de0e2a31",
+          "hostPort": 27083
+        },
+        {
+          "containerName": "ew-watcher-4",
+          "publicKey": "ed239e33bbc0873e6567eea2db62980e430969ca2374ca43d5e7cd22a116b62f58",
+          "hostPort": 27084
+        },
+        {
+          "containerName": "ew-watcher-5",
+          "publicKey": "edd1cbbd4752b4101d3a2cfd3aaf610e08f2454ec93d5fb1127ef44afb4217d541",
+          "hostPort": 27085
+        }
+      ],
+      "consensus": {
+        "commonLedgerCount": 21,
+        "firstCommonSeq": 1,
+        "lastCommonSeq": 23,
+        "forksDetected": 0,
+        "sampleLedgers": [
+          {
+            "seq": 17,
+            "lclHash": "134956ad",
+            "stateHash": "c1fd9c75",
+            "nodes": 5
+          },
+          {
+            "seq": 18,
+            "lclHash": "4189a8df",
+            "stateHash": "df7c7af6",
+            "nodes": 5
+          },
+          {
+            "seq": 19,
+            "lclHash": "80ed9328",
+            "stateHash": "4e4be1f1",
+            "nodes": 5
+          },
+          {
+            "seq": 22,
+            "lclHash": "56cd6791",
+            "stateHash": "9379299d",
+            "nodes": 5
+          },
+          {
+            "seq": 23,
+            "lclHash": "a05a6603",
+            "stateHash": "6c8816f3",
+            "nodes": 5
+          }
+        ]
+      }
+    },
+    "target": {
+      "appId": "superdex-wasm-live",
+      "count": 3,
+      "thresholdPct": 66,
+      "nodes": [
+        {
+          "containerName": "ew-target-1",
+          "publicKey": "ed799bd592ab9b5aee963461e73a2cb36d705bd2ea40d979ee418d0565825782dc",
+          "hostPort": 27181
+        },
+        {
+          "containerName": "ew-target-2",
+          "publicKey": "ed2c03af11973161cbb141139347a57a6d15604f011439501c9fb48dbac8335a52",
+          "hostPort": 27182
+        },
+        {
+          "containerName": "ew-target-3",
+          "publicKey": "ed99a63b27140cdac8d07101833fed656e950895724f587e1bc3f3dc5efbe56e4a",
+          "hostPort": 27183
+        }
+      ],
+      "postExecVerifiedContainers": [
+        "ew-target-1",
+        "ew-target-2",
+        "ew-target-3"
+      ],
+      "consensus": {
+        "commonLedgerCount": 43,
+        "firstCommonSeq": 6,
+        "lastCommonSeq": 48,
+        "forksDetected": 0,
+        "ledgersAcrossHotSwap": [
+          {
+            "seq": 41,
+            "lclHash": "dab801f1",
+            "stateHash": "95a4ea1c",
+            "nodes": 3
+          },
+          {
+            "seq": 42,
+            "lclHash": "07d54727",
+            "stateHash": "28f8cc1c",
+            "nodes": 3
+          },
+          {
+            "seq": 43,
+            "lclHash": "15cad7db",
+            "stateHash": "4474b7f3",
+            "nodes": 3
+          },
+          {
+            "seq": 44,
+            "lclHash": "3d453906",
+            "stateHash": "f2237078",
+            "nodes": 3
+          },
+          {
+            "seq": 45,
+            "lclHash": "54c96c9b",
+            "stateHash": "c782a0b2",
+            "nodes": 3
+          },
+          {
+            "seq": 46,
+            "lclHash": "bfb77d64",
+            "stateHash": "f02471fd",
+            "nodes": 3
+          },
+          {
+            "seq": 47,
+            "lclHash": "91d6a86a",
+            "stateHash": "840bc00d",
+            "nodes": 3
+          },
+          {
+            "seq": 48,
+            "lclHash": "7cd6f3d2",
+            "stateHash": "49b754ce",
+            "nodes": 3
+          }
+        ]
+      }
+    }
+  },
+  "wasmArtifacts": {
+    "kernelV1": {
+      "version": 1,
+      "byteLength": 224,
+      "sha256": "a261c401a253d72b9a953a6e9b7253b110200786488dce19480a5af61d4895fc"
+    },
+    "kernelV2": {
+      "version": 2,
+      "byteLength": 317,
+      "sha256": "18ffd1fba398dca6e40ba8160fac7297ff693b9d701804996b822a1f745f5038"
+    },
+    "guardWasmSha256": "f5c738cfabdf3244285024b1f9164a8db40053bd0819951f90090b6217f69ac7"
+  },
+  "certificates": {
+    "guardCert": {
+      "appId": "superdex-wasm-live",
+      "certId": "ew-guard-19-1",
+      "certType": "GUARD_CERT",
+      "digestHex": "a25b60dcff2c28f91e6aed898882b11076675b7395d1e4da0b5a2542a0a2c85f",
+      "groupPubKeyHex": "7fc9892c4c76174d5c6d8df02ec3385b7b78345dacac20b2f6eb8b03429724be",
+      "lclSeqNo": 19,
+      "signatureHex": "09856bdcf70bc0a5a6ec2ae646b8d3427d80388bf32fccfbd359ca0c700228b6b3b8dad3b89b1d71022d99aef4ce96b92d9bba1812dcd6bdeafbcdbd48085203",
+      "signerIds": [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "0200000000000000000000000000000000000000000000000000000000000000",
+        "0300000000000000000000000000000000000000000000000000000000000000",
+        "0500000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "wasmGuardSha256": "f5c738cfabdf3244285024b1f9164a8db40053bd0819951f90090b6217f69ac7"
+    },
+    "patchCert": {
+      "appId": "superdex-wasm-live",
+      "bundleSha256": "18ffd1fba398dca6e40ba8160fac7297ff693b9d701804996b822a1f745f5038",
+      "certId": "ew-patch-23-2",
+      "certType": "PATCH_CERT",
+      "digestHex": "a58f411f94031d17675bd3433ed228da03c6ce2e679c822c1009ab79603b84aa",
+      "groupPubKeyHex": "7fc9892c4c76174d5c6d8df02ec3385b7b78345dacac20b2f6eb8b03429724be",
+      "lclSeqNo": 23,
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "signatureHex": "4acb2c1b5cab07dd400025095e04432d251e643cb9612662db192eca614346bf09529ad36124b01d6570f1900711531215a1f50ea64b046b2cf06d5110414f05",
+      "signerIds": [
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "0200000000000000000000000000000000000000000000000000000000000000",
+        "0400000000000000000000000000000000000000000000000000000000000000",
+        "0500000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "verification": {
+        "gatesPassed": 4,
+        "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+        "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+        "quorumMatchingWatchers": 5,
+        "tupleDigest": "3406fdef858d3faefa5ba62762833633326e3277e90b89e247097bfd983bf8cf"
+      }
+    }
+  },
+  "independentSandboxVerifications": [
+    {
+      "containerName": "ew-watcher-1",
+      "watcherPubKey": "ed4bd4e2c0f2c0c4d9e519b9c9fe45dbc26f1732d01e5976781b9933ab33b5803b",
+      "patchId": "patch-wasm-9d6ead4ddfa6",
+      "gatesPassed": 4,
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+      "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+      "sandboxBoundary": {
+        "permActive": true,
+        "netBlocked": true,
+        "childBlocked": true,
+        "workerBlocked": true
+      }
+    },
+    {
+      "containerName": "ew-watcher-2",
+      "watcherPubKey": "ed6551c7458c8f22fe076de889918de25d4cb9b10f071344790a12d7514c48eb4f",
+      "patchId": "patch-wasm-9d6ead4ddfa6",
+      "gatesPassed": 4,
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+      "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+      "sandboxBoundary": {
+        "permActive": true,
+        "netBlocked": true,
+        "childBlocked": true,
+        "workerBlocked": true
+      }
+    },
+    {
+      "containerName": "ew-watcher-3",
+      "watcherPubKey": "edd9aceb0a24a1fa8bea125a66df530947d9179436880942a639d7e739de0e2a31",
+      "patchId": "patch-wasm-9d6ead4ddfa6",
+      "gatesPassed": 4,
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+      "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+      "sandboxBoundary": {
+        "permActive": true,
+        "netBlocked": true,
+        "childBlocked": true,
+        "workerBlocked": true
+      }
+    },
+    {
+      "containerName": "ew-watcher-4",
+      "watcherPubKey": "ed239e33bbc0873e6567eea2db62980e430969ca2374ca43d5e7cd22a116b62f58",
+      "patchId": "patch-wasm-9d6ead4ddfa6",
+      "gatesPassed": 4,
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+      "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+      "sandboxBoundary": {
+        "permActive": true,
+        "netBlocked": true,
+        "childBlocked": true,
+        "workerBlocked": true
+      }
+    },
+    {
+      "containerName": "ew-watcher-5",
+      "watcherPubKey": "edd1cbbd4752b4101d3a2cfd3aaf610e08f2454ec93d5fb1127ef44afb4217d541",
+      "patchId": "patch-wasm-9d6ead4ddfa6",
+      "gatesPassed": 4,
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+      "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+      "sandboxBoundary": {
+        "permActive": true,
+        "netBlocked": true,
+        "childBlocked": true,
+        "workerBlocked": true
+      }
+    }
+  ],
+  "patches": {
+    "patch-wasm-9d6ead4ddfa6": {
+      "activateAtLcl": 24,
+      "appId": "superdex-wasm-live",
+      "approvedAtLcl": 23,
+      "approvedCertId": "ew-patch-23-2",
+      "bundleBase64": "AGFzbQEAAAABEgNgAX8AYAABf2AFfn5+fn4BfgMEAwABAgYHAX8BQdAPCwc/BA5mdWVsX3JlbWFpbmluZwMACnJlc2V0X2Z1ZWwAAA5rZXJuZWxfdmVyc2lvbgABDGNvbXB1dGVfc3dhcAACCs4BAwYAIAAkAAsUACMAQQFrJAAjAEEASARAAAtBAguvAQEDfiMAQRlrJAAjAEEASARAAAsgACAEVQRAQn8PCyAAQgBXBEBCfw8LIABCgICapuqv4wFVBEBCfw8LIAFCAFMEQEJ/DwsgAkIAVyADQgBXcgRAQn8PCyAAQvLNAH5CkM4AfyEFIAIgBXwhBiAGUARAQn8PCyAFQgBXIAZCAFdyBEBCfw8LIAUgA34gBn8hByAHIAFTBEBCfw8LIAdCAFcgByADWXIEQEJ/DwsgBws=",
+      "bundleFileName": "kernel.wasm",
+      "bundleSha256": "18ffd1fba398dca6e40ba8160fac7297ff693b9d701804996b822a1f745f5038",
+      "canaryClusterId": null,
+      "canaryVaultAddresses": {},
+      "engine": "deterministic_ast_v1_wasm_kernel",
+      "incidentId": "inc-64dbe9864dd7",
+      "patchId": "patch-wasm-9d6ead4ddfa6",
+      "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+      "proposedAtLcl": 23,
+      "proposerPubKey": "ed239e33bbc0873e6567eea2db62980e430969ca2374ca43d5e7cd22a116b62f58",
+      "status": "approved",
+      "votesByWatcher": {
+        "ed239e33bbc0873e6567eea2db62980e430969ca2374ca43d5e7cd22a116b62f58": {
+          "failedGate": null,
+          "gatesPassed": 4,
+          "ok": true,
+          "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+          "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+          "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+          "tupleDigest": "3406fdef858d3faefa5ba62762833633326e3277e90b89e247097bfd983bf8cf",
+          "votedAtLcl": 23
+        },
+        "ed4bd4e2c0f2c0c4d9e519b9c9fe45dbc26f1732d01e5976781b9933ab33b5803b": {
+          "failedGate": null,
+          "gatesPassed": 4,
+          "ok": true,
+          "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+          "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+          "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+          "tupleDigest": "3406fdef858d3faefa5ba62762833633326e3277e90b89e247097bfd983bf8cf",
+          "votedAtLcl": 23
+        },
+        "ed6551c7458c8f22fe076de889918de25d4cb9b10f071344790a12d7514c48eb4f": {
+          "failedGate": null,
+          "gatesPassed": 4,
+          "ok": true,
+          "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+          "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+          "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+          "tupleDigest": "3406fdef858d3faefa5ba62762833633326e3277e90b89e247097bfd983bf8cf",
+          "votedAtLcl": 23
+        },
+        "edd1cbbd4752b4101d3a2cfd3aaf610e08f2454ec93d5fb1127ef44afb4217d541": {
+          "failedGate": null,
+          "gatesPassed": 4,
+          "ok": true,
+          "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+          "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+          "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+          "tupleDigest": "3406fdef858d3faefa5ba62762833633326e3277e90b89e247097bfd983bf8cf",
+          "votedAtLcl": 23
+        },
+        "edd9aceb0a24a1fa8bea125a66df530947d9179436880942a639d7e739de0e2a31": {
+          "failedGate": null,
+          "gatesPassed": 4,
+          "ok": true,
+          "patchedCodeHash": "ce21b252a5217f16b454d86c49351c40d014090616b77e59a3505ea5bc2c2e5f",
+          "postPoVStateHash": "dc756cb3a1ccae2e90fa6c8f32c248af6c58d1cd90fb541cd82b694e4f448066",
+          "postShadowStateHash": "1a2218e6fd797d0d45678a9a324470db552304dc0c5f4d1843ce5621f30d0a98",
+          "tupleDigest": "3406fdef858d3faefa5ba62762833633326e3277e90b89e247097bfd983bf8cf",
+          "votedAtLcl": 23
+        }
+      }
+    }
+  },
+  "liveTrafficVerification": {
+    "persistentUserDisconnects": 0,
+    "aliceSwap1PreAttack": {
+      "ok": true,
+      "action": "swap",
+      "lclSeqNo": 10,
+      "trader": "alice",
+      "pair": "EVR/XAH",
+      "amountIn": "100000",
+      "amountOut": "99600",
+      "kernelVersion": 1,
+      "kernelSha256": "a261c401a253d72b9a953a6e9b7253b110200786488dce19480a5af61d4895fc",
+      "fuelUsed": 25,
+      "seq": 1
+    },
+    "exploitRoundLcl": 14,
+    "exploitViolation": {
+      "id": "solvency_violation",
+      "detail": "Negative balance on hacker.XAH=-13559955"
+    },
+    "repeatExploitBlockedByWasmGuard": {
+      "ok": false,
+      "action": "swap",
+      "rejected": true,
+      "lclSeqNo": 22,
+      "trader": "hacker",
+      "pair": "EVR/XAH",
+      "amountIn": "-12000000",
+      "rejectedBy": "guard-f758f791a335:wasm",
+      "reason": "everwatch_tier1_wasm_guard_rejected",
+      "kernelVersion": 1
+    },
+    "aliceSwap2DuringTier1Guard": {
+      "ok": true,
+      "action": "swap",
+      "lclSeqNo": 25,
+      "trader": "alice",
+      "pair": "BTC/XAH",
+      "amountIn": "50000",
+      "amountOut": "49800",
+      "kernelVersion": 1,
+      "kernelSha256": "a261c401a253d72b9a953a6e9b7253b110200786488dce19480a5af61d4895fc",
+      "fuelUsed": 25,
+      "seq": 2
+    },
+    "postSwapExploitBlockedNativelyByKernelV2": {
+      "ok": false,
+      "action": "swap",
+      "rejected": true,
+      "lclSeqNo": 42,
+      "trader": "hacker",
+      "pair": "EVR/XAH",
+      "amountIn": "-12000000",
+      "rejectedBy": "kernel_v2_wasm",
+      "reason": "kernel_v2_wasm_rejected",
+      "kernelVersion": 2,
+      "fuelUsed": 25
+    },
+    "aliceSwap3PostSwapRestoredRoute": {
+      "ok": true,
+      "action": "swap",
+      "lclSeqNo": 45,
+      "trader": "alice",
+      "pair": "EVR/XAH",
+      "amountIn": "75000",
+      "amountOut": "96218",
+      "kernelVersion": 2,
+      "kernelSha256": "18ffd1fba398dca6e40ba8160fac7297ff693b9d701804996b822a1f745f5038",
+      "fuelUsed": 25,
+      "seq": 3
+    }
+  }
+}
