@@ -5,7 +5,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/brand/logo-light.svg" />
-  <img src="docs/brand/logo-light.svg" width="431" alt="EverWatch" />
+  <img src="docs/brand/logo-light.svg" width="414" alt="EverWatch" />
 </picture>
 
 <br />
@@ -139,7 +139,7 @@ const agent = new EverWatchTargetAgent({ manifest, stateDir, cacheDir });
 | Guide | Topics |
 |---|---|
 | [Trust Model & Architecture](docs/TRUST_AND_ARCHITECTURE.md) | Class A vs. Class B threat boundaries, `N >= 3f + 1` BFT fault bounds, Zero-Admin Vault immutability, and 4-gate sandbox guarantees |
-| [Brand Standards](docs/brand/README.md) | Sentinel Oculus (`C2`) geometry, Sentinel Amber palette, Geist Bold logotype outlines, and four-protocol Swiss quartet system |
+| [Brand Standards](docs/brand/README.md) | Eclipse Radar Oculus (`C2`) geometry, Sentinel Amber palette, two-weight Geist outlines, and four-protocol Swiss quartet system |
 | [Hardened HotPocket Config](config/hp.cfg.override) | Private NPL & consensus P2P lockdown (`msg_forwarding: false`, `peer_discovery.enabled: false`, `threshold: 80`) |
 
 > [!WARNING]
