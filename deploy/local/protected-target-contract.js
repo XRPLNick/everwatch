@@ -16,8 +16,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const { ed25519 } = require('@noble/curves/ed25519.js');
 const { canonicalStringify, sha256Hex } = require('../../src/core/canonical');
-const { EverWatchTargetAgent } = require('../../sdk/agent');
+const { EverWatchTargetAgent, stageAtomicPostExecRollback } = require('../../sdk/agent');
 const { instantiateDeterministicWasm } = require('../../src/wasm');
 
 const ROUND_WATCHDOG_MS = 120_000;
@@ -160,6 +161,12 @@ function createInitialTargetState() {
     activeKernelVersion: 1,
     activeKernelSha256: null,
     retiredPatchedIncidents: {},
+    preExecPreventedCount: 0,
+    pendingPreExecAlert: null,
+    autoRollbackCount: 0,
+    lastAutoRollback: null,
+    clusterLocked: false,
+    pendingClusterLock: null,
   };
 }
 
@@ -228,13 +235,117 @@ function writeJsonAtomic(filePath, obj) {
   fs.renameSync(tmp, filePath);
 }
 
-function loadKernelFromStateDir(stateDir) {
-  const kernelPath = path.join(stateDir, 'kernel.wasm');
+function loadKernelFromFile(kernelPath) {
   const bytes = fs.readFileSync(kernelPath);
   const handle = instantiateDeterministicWasm(bytes, { fuelLimit: 2000, audit: true });
   const verCall = handle.callExport('kernel_version', [], 2000);
   const kernelVersion = verCall.ok ? Number(verCall.result) : 0;
   return { handle, bytes, kernelVersion, kernelSha256: handle.sha256 };
+}
+
+function loadKernelFromStateDir(stateDir) {
+  return loadKernelFromFile(path.join(stateDir, 'kernel.wasm'));
+}
+
+function resolveKeyDir(stateDir) {
+  if (process.env.EVERWATCH_KEY_DIR) return process.env.EVERWATCH_KEY_DIR;
+  const marker = `${path.sep}contract_fs${path.sep}`;
+  if (stateDir.includes(marker)) {
+    return path.join(stateDir.split(marker)[0], 'keys');
+  }
+  return path.resolve(stateDir, '..', 'keys');
+}
+
+function readJsonSafe(filePath, fallback = null) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeTargetPatchCfg(stateDir, { unl, roundtime, threshold, consensusMode = 'public', nplMode = 'public' }) {
+  const patchPath = path.resolve(stateDir, '..', 'patch.cfg');
+  const existing = readJsonSafe(patchPath, {}) || {};
+  const sortedUnl = Array.from(
+    new Set((unl || []).map((k) => String(k || '').trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))
+  ).sort();
+  if (sortedUnl.length === 0) throw new Error('empty_valid_unl');
+  const nextPatch = {
+    bin_path: existing.bin_path || '/usr/bin/node',
+    bin_args: existing.bin_args || 'index.js',
+    ...(existing.environment && typeof existing.environment === 'object' ? { environment: existing.environment } : {}),
+    version: existing.version || '0.3.0',
+    max_input_ledger_offset: Number(existing.max_input_ledger_offset || 10),
+    unl: sortedUnl,
+    consensus: {
+      mode: consensusMode,
+      roundtime: Number(roundtime || existing.consensus?.roundtime || 2000),
+      stage_slice: Number(existing.consensus?.stage_slice || 25),
+      threshold: Number(threshold),
+    },
+    npl: { mode: nplMode },
+    ...(existing.round_limits && typeof existing.round_limits === 'object' ? { round_limits: existing.round_limits } : {}),
+  };
+  const tmp = `${patchPath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(nextPatch, null, 2) + '\n', { mode: 0o664 });
+  fs.renameSync(tmp, patchPath);
+  return nextPatch;
+}
+
+function verifyTargetOwnerSignature(payloadObj, signatureHex, ownerPubKeyHex) {
+  try {
+    if (!payloadObj || typeof payloadObj !== 'object' || typeof signatureHex !== 'string' || typeof ownerPubKeyHex !== 'string') {
+      return false;
+    }
+    const cleanPub = ownerPubKeyHex.trim().toLowerCase();
+    const rawPubHex = cleanPub.length === 66 && cleanPub.startsWith('ed') ? cleanPub.slice(2) : cleanPub;
+    if (!/^[0-9a-f]{64}$/.test(rawPubHex)) return false;
+    const cleanSig = signatureHex.trim().toLowerCase();
+    if (!/^[0-9a-f]{128}$/.test(cleanSig)) return false;
+    const msg = Buffer.from(canonicalStringify(payloadObj), 'utf8');
+    return ed25519.verify(
+      Uint8Array.from(Buffer.from(cleanSig, 'hex')),
+      Uint8Array.from(msg),
+      Uint8Array.from(Buffer.from(rawPubHex, 'hex'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function ensureTargetGenesisMeshPeers(ctx, config, keyDir, { force = false } = {}) {
+  const nodesByPubKey = config?.genesisBootstrap?.nodesByPubKey;
+  if (!nodesByPubKey || typeof nodesByPubKey !== 'object') {
+    return { skipped: true, reason: 'no_genesis_bootstrap' };
+  }
+  const myPk = String(ctx?.publicKey || '').trim().toLowerCase();
+  const rawPeers = nodesByPubKey[myPk]?.knownPeers;
+  const knownPeers = Array.isArray(rawPeers)
+    ? Array.from(new Set(rawPeers.map((p) => String(p || '').trim()).filter(Boolean))).sort()
+    : [];
+  if (knownPeers.length === 0) return { skipped: true, reason: 'no_known_peers_for_node', nodePublicKey: myPk };
+  if (typeof ctx?.updatePeers !== 'function') return { skipped: true, reason: 'update_peers_unavailable', knownPeers };
+
+  const syncFile = path.join(keyDir, 'peers-synced.json');
+  if (!force) {
+    const prev = readJsonSafe(syncFile, null);
+    const prevPeers = Array.isArray(prev?.knownPeers) ? prev.knownPeers.slice().sort() : [];
+    if (prev?.nodePublicKey === myPk && prevPeers.length === knownPeers.length && prevPeers.every((p, i) => p === knownPeers[i])) {
+      return { updated: false, alreadySynced: true, knownPeers };
+    }
+  }
+  await ctx.updatePeers(knownPeers, []);
+  try {
+    fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 });
+    const tmp = `${syncFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ nodePublicKey: myPk, knownPeers }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, syncFile);
+  } catch {
+    // non-fatal
+  }
+  return { updated: true, knownPeers };
 }
 
 function resolveCacheDir(stateDir) {
@@ -275,8 +386,16 @@ function buildRegressionVectors() {
 async function runTargetRound(ctx) {
   const stateDir = process.cwd();
   const cacheDir = resolveCacheDir(stateDir);
+  const keyDir = resolveKeyDir(stateDir);
   const config = loadTargetConfig(stateDir);
-  const kernel = loadKernelFromStateDir(stateDir);
+  await ensureTargetGenesisMeshPeers(ctx, config, keyDir).catch(() => {});
+
+  if (ctx.mode === 'consensus_fallback') {
+    await ensureTargetGenesisMeshPeers(ctx, config, keyDir, { force: true }).catch(() => {});
+    return;
+  }
+
+  let kernel = loadKernelFromStateDir(stateDir);
   const agent = new EverWatchTargetAgent({
     manifest: config.manifest,
     cacheDir,
@@ -309,12 +428,18 @@ async function runTargetRound(ctx) {
     }
   }
 
-  // Readonly requests: status, everwatch_probe, everwatch_pov_bundle
+  // Readonly requests: status, everwatch_probe, everwatch_pov_bundle, sync_peers
   if (ctx.readonly) {
     const inv = checkTargetInvariants(state);
     for (const { user, msg } of parsedByUser) {
       const q = msg.type || msg.query;
-      if (q === 'status') {
+      if (q === 'sync_peers') {
+        const ps = await ensureTargetGenesisMeshPeers(ctx, config, keyDir, { force: true }).catch((err) => ({
+          updated: false,
+          error: err.message,
+        }));
+        await user.send(Buffer.from(JSON.stringify({ ok: !ps.error, type: 'sync_peers', ...ps }), 'utf8'));
+      } else if (q === 'status') {
         const ew = agent.ensureStateBucket(state);
         const activeGuards = Object.values(ew.activeGuards || {}).filter((g) => lclSeqNo < Number(g.expiresAtLcl));
         await user.send(Buffer.from(JSON.stringify({
@@ -323,13 +448,22 @@ async function runTargetRound(ctx) {
           appId: config.manifest.appId,
           lclSeqNo,
           nodePublicKey,
+          unlSize: ctx.unl && typeof ctx.unl.list === 'function' ? ctx.unl.list().length : null,
+          clusterLocked: Boolean(state.clusterLocked),
+          pendingClusterLock: state.pendingClusterLock || null,
           kernelVersion: kernel.kernelVersion,
           kernelSha256: kernel.kernelSha256,
           activeGuardIds: activeGuards.map((g) => g.guardId).sort(),
           activeWasmGuardSha256s: activeGuards.map((g) => g.wasmGuardSha256).filter(Boolean).sort(),
           pendingHotSwap: ew.pendingHotSwap || null,
+          canaryWindow: ew.canaryWindow || null,
           appliedCertCount: Object.keys(ew.appliedCertIds || {}).length,
           invariantReport: inv,
+          preExecutionProtection: Boolean(config.preExecutionProtection),
+          preExecPreventedCount: Number(state.preExecPreventedCount || 0),
+          pendingPreExecAlert: state.pendingPreExecAlert || null,
+          autoRollbackCount: Number(state.autoRollbackCount || 0),
+          lastAutoRollback: state.lastAutoRollback || null,
           balances: state.balances,
           pools: state.pools,
           executedSwapCount: state.executedSwaps.length,
@@ -338,17 +472,32 @@ async function runTargetRound(ctx) {
           stateHash: sha256Hex(canonicalStringify(state)),
         }), 'utf8'));
       } else if (q === 'everwatch_probe') {
+        const probeInv = inv.ok && state.pendingPreExecAlert && kernel.kernelVersion !== 2
+          ? {
+              ok: false,
+              preExecPrevented: true,
+              liveStateSolvent: true,
+              violations: state.pendingPreExecAlert.violations || [
+                { id: state.pendingPreExecAlert.invariantId || 'solvency_violation', detail: 'Pre-execution exploit blocked' },
+              ],
+            }
+          : inv;
         const probe = agent.handleProbe(state, {
           lclSeqNo,
           lclHash: ctx.lclHash || null,
           nodePublicKey,
           codeHash: kernel.kernelSha256,
-          invariantReport: inv,
+          invariantReport: probeInv,
         });
         await user.send(Buffer.from(JSON.stringify({
           ...probe,
           kernelVersion: kernel.kernelVersion,
           kernelSha256: kernel.kernelSha256,
+          liveInvariantReport: inv,
+          preExecutionProtection: Boolean(config.preExecutionProtection),
+          preExecPreventedCount: Number(state.preExecPreventedCount || 0),
+          autoRollbackCount: Number(state.autoRollbackCount || 0),
+          lastAutoRollback: state.lastAutoRollback || null,
         }), 'utf8'));
       } else if (q === 'everwatch_pov_bundle') {
         const targetLcl = state.lastExploitLcl !== null && state.lastExploitLcl !== undefined
@@ -387,25 +536,171 @@ async function runTargetRound(ctx) {
   state.lastRound = lclSeqNo;
   const ew = agent.ensureStateBucket(state);
 
-  // If post_exec.sh swapped kernel.wasm to v2, mark hot-swap active and retire temporary Tier-1
-  // guards tied to the patched incident so the permanently healed route resumes automatically!
-  if (kernel.kernelVersion !== state.activeKernelVersion || kernel.kernelSha256 !== state.activeKernelSha256) {
+  // 3-step Genesis UNL lock-in ladder (for multi-host Evernode Mainnet deployment)
+  if (state.pendingClusterLock) {
+    const fin = state.pendingClusterLock;
+    if (fin.midThreshold && !fin.midApplied && lclSeqNo >= Number(fin.midAtLcl || 0) && lclSeqNo < Number(fin.activateAtLcl || 0)) {
+      writeTargetPatchCfg(stateDir, {
+        unl: fin.unl,
+        roundtime: fin.roundtime,
+        threshold: fin.midThreshold,
+        consensusMode: 'public',
+        nplMode: 'public',
+      });
+      fin.midApplied = true;
+    } else if (lclSeqNo >= Number(fin.activateAtLcl || 0)) {
+      writeTargetPatchCfg(stateDir, {
+        unl: fin.unl,
+        roundtime: fin.roundtime,
+        threshold: fin.finalThreshold,
+        consensusMode: fin.finalConsensusMode || 'private',
+        nplMode: fin.finalNplMode || 'private',
+      });
+      delete state.pendingClusterLock;
+      state.clusterLocked = true;
+      state.clusterLockedAtLcl = lclSeqNo;
+    }
+  }
+
+  // Helper: deterministic Canary automatic rollback + hot-standby fallback to kernel.wasm.prev
+  const triggerDeterministicCanaryRollback = (reason) => {
+    const failedVer = kernel.kernelVersion;
+    const failedSha = kernel.kernelSha256;
+    const prevPath = path.join(stateDir, 'kernel.wasm.prev');
+    if (fs.existsSync(prevPath)) {
+      kernel = loadKernelFromFile(prevPath);
+    }
+    stageAtomicPostExecRollback({
+      stateDir,
+      bundleFileName: 'kernel.wasm',
+      reason,
+      lclSeqNo,
+    });
+    if (ew.prePatchGuardsBackup && typeof ew.prePatchGuardsBackup === 'object') {
+      ew.activeGuards = JSON.parse(canonicalStringify(ew.prePatchGuardsBackup));
+    }
     state.activeKernelVersion = kernel.kernelVersion;
     state.activeKernelSha256 = kernel.kernelSha256;
+    state.autoRollbackCount = Number(state.autoRollbackCount || 0) + 1;
+    state.lastAutoRollback = {
+      lclSeqNo,
+      patchId: ew.canaryWindow?.patchId || ew.pendingHotSwap?.patchId || null,
+      failedKernelVersion: failedVer,
+      failedKernelSha256: failedSha,
+      restoredKernelVersion: kernel.kernelVersion,
+      restoredKernelSha256: kernel.kernelSha256,
+      reason,
+    };
+    if (ew.canaryWindow) {
+      ew.canaryWindow.status = 'rolled_back';
+      ew.canaryWindow.rolledBackAtLcl = lclSeqNo;
+      ew.canaryWindow.reason = reason;
+    }
+    if (ew.pendingHotSwap) {
+      ew.pendingHotSwap.status = 'rolled_back';
+      ew.pendingHotSwap.rolledBackAtLcl = lclSeqNo;
+      ew.pendingHotSwap.rollbackReason = reason;
+    }
+  };
+
+  // Detect post_exec.sh swap of kernel.wasm -> enter Canary Window and run deterministic self-test
+  if (kernel.kernelVersion !== state.activeKernelVersion || kernel.kernelSha256 !== state.activeKernelSha256) {
     if (ew.pendingHotSwap && ew.pendingHotSwap.status === 'post_exec_staged') {
-      ew.pendingHotSwap.status = 'active';
-      ew.pendingHotSwap.activatedAtLcl = lclSeqNo;
-      ew.pendingHotSwap.activeKernelVersion = kernel.kernelVersion;
-      ew.pendingHotSwap.activeKernelSha256 = kernel.kernelSha256;
-      // Clear superseded temporary Tier-1 guards now that the permanent Wasm kernel v2 is live
-      ew.activeGuards = {};
+      const canaryRounds = Number(config.manifest?.canaryWindowRounds || 25);
+      ew.canaryWindow = {
+        patchId: ew.pendingHotSwap.patchId,
+        activatedAtLcl: lclSeqNo,
+        endsAtLcl: lclSeqNo + canaryRounds,
+        kernelVersion: kernel.kernelVersion,
+        kernelSha256: kernel.kernelSha256,
+        status: 'monitoring',
+      };
+
+      // Deterministic in-round Canary health check before serving live swaps
+      const canaryCheck = kernel.handle.callExport('compute_swap', [50000n, 1n, 100000000n, 100000000n, 10000000n], 2000);
+      if (!canaryCheck.ok || canaryCheck.result <= 0n) {
+        triggerDeterministicCanaryRollback(
+          canaryCheck.ok ? 'canary_probe_invalid_output' : `canary_probe_wasm_trap:${canaryCheck.error}`
+        );
+      } else {
+        state.activeKernelVersion = kernel.kernelVersion;
+        state.activeKernelSha256 = kernel.kernelSha256;
+        ew.pendingHotSwap.status = 'active';
+        ew.pendingHotSwap.activatedAtLcl = lclSeqNo;
+        ew.pendingHotSwap.activeKernelVersion = kernel.kernelVersion;
+        ew.pendingHotSwap.activeKernelSha256 = kernel.kernelSha256;
+        // Clear superseded temporary Tier-1 guards now that the verified healthy kernel v2 is live
+        ew.activeGuards = {};
+        if (kernel.kernelVersion === 2) {
+          state.pendingPreExecAlert = null;
+        }
+      }
+    } else {
+      state.activeKernelVersion = kernel.kernelVersion;
+      state.activeKernelSha256 = kernel.kernelSha256;
+    }
+  } else if (ew.canaryWindow && ew.canaryWindow.status === 'monitoring') {
+    if (lclSeqNo >= Number(ew.canaryWindow.endsAtLcl || 0)) {
+      ew.canaryWindow.status = 'passed';
+      ew.canaryWindow.passedAtLcl = lclSeqNo;
     }
   }
 
   const certResponses = [];
   const swapRequests = [];
   for (const item of parsedByUser) {
-    if (item.msg.action === 'ingest_everwatch_cert') {
+    if (item.msg.action === 'activate_cluster_unl') {
+      const gb = config?.genesisBootstrap;
+      if (!gb || !gb.ownerPubKeyHex || !Array.isArray(gb.targetUnl) || gb.targetUnl.length < 2) {
+        await item.user.send(Buffer.from(JSON.stringify({ ok: false, error: 'genesis_bootstrap_not_configured' }), 'utf8'));
+        continue;
+      }
+      if (state.clusterLocked || state.pendingClusterLock) {
+        await item.user.send(Buffer.from(JSON.stringify({ ok: false, error: 'cluster_already_locked' }), 'utf8'));
+        continue;
+      }
+      const expectedOwner = String(gb.ownerPubKeyHex).trim().toLowerCase();
+      const senderPub = String(item.user.publicKey || '').trim().toLowerCase();
+      if (senderPub !== expectedOwner || !verifyTargetOwnerSignature(item.msg.payload, item.msg.signatureHex, expectedOwner)) {
+        await item.user.send(Buffer.from(JSON.stringify({ ok: false, error: 'unauthorized_owner_signature' }), 'utf8'));
+        continue;
+      }
+      const targetUnl = Array.from(
+        new Set(gb.targetUnl.map((k) => String(k || '').trim().toLowerCase()).filter((k) => /^ed[0-9a-f]{64}$/.test(k)))
+      ).sort();
+      const roundtime = Number(gb.roundtimeMs || 2000);
+      const finalThreshold = Number(gb.finalThresholdPct || 66);
+      const midThreshold = targetUnl.length >= 4 && finalThreshold > 60 ? 60 : 0;
+      const midAfter = Number(gb.midAfterLedgers || 5);
+      const finalizeAfter = Number(gb.finalizeAfterLedgers || 10);
+
+      writeTargetPatchCfg(stateDir, {
+        unl: targetUnl,
+        roundtime,
+        threshold: 20,
+        consensusMode: 'public',
+        nplMode: 'public',
+      });
+      state.pendingClusterLock = {
+        unl: targetUnl,
+        roundtime,
+        midThreshold,
+        midApplied: false,
+        midAtLcl: lclSeqNo + midAfter,
+        finalThreshold,
+        activateAtLcl: lclSeqNo + finalizeAfter,
+        finalConsensusMode: gb.finalConsensusMode || 'private',
+        finalNplMode: gb.finalNplMode || 'private',
+      };
+      await item.user.send(Buffer.from(JSON.stringify({
+        ok: true,
+        action: 'activate_cluster_unl',
+        unlSize: targetUnl.length,
+        tempThreshold: 20,
+        finalThreshold,
+        finalizeAtLcl: lclSeqNo + finalizeAfter,
+      }), 'utf8'));
+    } else if (item.msg.action === 'ingest_everwatch_cert') {
       const res = await agent.ingestCertificate(item.msg.cert, state, {
         curLcl: lclSeqNo,
         curTimestampMs: timestampMs,
@@ -434,6 +729,7 @@ async function runTargetRound(ctx) {
 
   let roundExecuted = 0;
   let roundRejected = 0;
+  let preExecPreventedInRound = null;
   const swapUserReplies = [];
 
   for (const { user, msg } of swapRequests) {
@@ -481,7 +777,13 @@ async function runTargetRound(ctx) {
     const balIn = BigInt(state.balances[trader][assets.assetIn] || '0');
     const balOut = BigInt(state.balances[trader][assets.assetOut] || '0');
 
-    const swapCall = kernel.handle.callExport('compute_swap', [amountIn, minOut, resIn, resOut, balIn], 2000);
+    let swapCall = kernel.handle.callExport('compute_swap', [amountIn, minOut, resIn, resOut, balIn], 2000);
+    if (!swapCall.ok && ew.canaryWindow && ew.canaryWindow.status === 'monitoring') {
+      // Unexpected Wasm trap during Canary Window -> immediately roll back and re-execute on hot-standby kernel.wasm.prev!
+      triggerDeterministicCanaryRollback(`canary_live_swap_trap:${swapCall.error}`);
+      swapCall = kernel.handle.callExport('compute_swap', [amountIn, minOut, resIn, resOut, balIn], 2000);
+    }
+
     if (!swapCall.ok || swapCall.result === -1n) {
       roundRejected += 1;
       const rec = {
@@ -501,6 +803,55 @@ async function runTargetRound(ctx) {
     }
 
     const amountOut = swapCall.result;
+
+    // Pre-Execution First-Transaction Damage Prevention Gate (speculative copy-on-write invariant check)
+    if (config.preExecutionProtection) {
+      const speculative = JSON.parse(canonicalStringify(extractLedgerSlice(state)));
+      speculative.balances[trader][assets.assetIn] = (balIn - amountIn).toString();
+      speculative.balances[trader][assets.assetOut] = (balOut + amountOut).toString();
+      speculative.pools[pair].reserveIn = (resIn + amountIn).toString();
+      speculative.pools[pair].reserveOut = (resOut - amountOut).toString();
+      const specInv = checkTargetInvariants(speculative);
+      if (!specInv.ok) {
+        // Discard speculative mutation -> ZERO simulated fund loss while capturing PoV reproducer!
+        roundRejected += 1;
+        state.preExecPreventedCount = Number(state.preExecPreventedCount || 0) + 1;
+        if (!preExecPreventedInRound) {
+          preExecPreventedInRound = {
+            preSlice: JSON.parse(canonicalStringify(extractLedgerSlice(state))),
+            failedSpecSlice: speculative,
+            msg,
+            violations: specInv.violations,
+          };
+        }
+        state.pendingPreExecAlert = {
+          lclSeqNo,
+          invariantId: specInv.violations[0]?.id || 'solvency_violation',
+          violations: specInv.violations,
+          preventedAtLcl: lclSeqNo,
+          trader,
+          pair,
+          amountIn: amountIn.toString(),
+        };
+        const rec = {
+          lclSeqNo,
+          trader,
+          pair,
+          amountIn: amountIn.toString(),
+          rejectedBy: 'everwatch_pre_exec_invariant_gate',
+          reason: specInv.violations[0]?.detail || 'pre_exec_invariant_violation',
+          preExecPrevented: true,
+          violations: specInv.violations,
+          kernelVersion: kernel.kernelVersion,
+          fuelUsed: swapCall.fuelUsed,
+        };
+        state.rejectedInputs.push(rec);
+        if (state.rejectedInputs.length > 100) state.rejectedInputs.shift();
+        swapUserReplies.push({ user, reply: { ok: false, action: 'swap', rejected: true, ...rec } });
+        continue;
+      }
+    }
+
     state.balances[trader][assets.assetIn] = (balIn - amountIn).toString();
     state.balances[trader][assets.assetOut] = (balOut + amountOut).toString();
     pool.reserveIn = (resIn + amountIn).toString();
@@ -517,6 +868,7 @@ async function runTargetRound(ctx) {
       kernelSha256: kernel.kernelSha256,
       fuelUsed: swapCall.fuelUsed,
       seq: msg.seq ?? null,
+      rolledBackInRound: Boolean(state.lastAutoRollback && state.lastAutoRollback.lclSeqNo === lclSeqNo),
     };
     state.executedSwaps.push(swapRec);
     if (state.executedSwaps.length > 100) state.executedSwaps.shift();
@@ -528,8 +880,21 @@ async function runTargetRound(ctx) {
   const postSliceHash = sha256Hex(canonicalStringify(postLedgerSlice));
 
   // Record swap rounds in out-of-contract_fs PoV ring buffer so Watchers can extract
-  // exact PoV reproducers + clean historical shadow traffic!
-  if (rawSwapInputs.length > 0) {
+  // exact PoV reproducers (including pre-execution prevented attacks!) + clean shadow traffic.
+  if (preExecPreventedInRound) {
+    agent.recordRound({
+      lclSeqNo,
+      timestampMs,
+      preState: preExecPreventedInRound.preSlice,
+      userInputs: [preExecPreventedInRound.msg],
+      nplObservations: [],
+      postStateHash: sha256Hex(canonicalStringify(preExecPreventedInRound.failedSpecSlice)),
+      invariantFailures: preExecPreventedInRound.violations,
+    });
+    if (state.lastExploitLcl === null) {
+      state.lastExploitLcl = lclSeqNo;
+    }
+  } else if (rawSwapInputs.length > 0) {
     agent.recordRound({
       lclSeqNo,
       timestampMs,

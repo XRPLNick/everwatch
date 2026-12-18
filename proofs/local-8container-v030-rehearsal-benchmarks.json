@@ -1,0 +1,131 @@
+{
+  "schemaVersion": "0.3.0",
+  "environment": "local_podman_hpcore_0.6.4_rehearsal",
+  "honestDisclosure": "Local 8-container C++ hpcore 0.6.4 Podman rehearsal (NOT Evernode Mainnet WAN). Mainnet WAN proof is recorded separately upon mainnet:deploy + mainnet:prove.",
+  "startedAt": "2026-12-17T23:55:09.642Z",
+  "completedAt": "2026-12-18T00:00:50.760Z",
+  "architecture": {
+    "watcherContainers": 5,
+    "watcherQuorum": "4-of-5",
+    "targetContainers": 3,
+    "targetQuorum": "2-of-3",
+    "sashimonoImage": "docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20"
+  },
+  "cryptography": {
+    "watcherGroupPubKeyHex": "1ffc2b6d8bd7fc5fbcf4a31ecfcefb3cb00d58c413628ea1aeda244b9cd6ce2b",
+    "explicitApproverPubKeyHex": "38725216474e56ac2aa6879f60d206e88f109dc89a464ea895a3f52654d0a6bd"
+  },
+  "benchmarksMs": {
+    "frostDkg5of5Ms": 31418,
+    "preExecPreventionLatencyMs": 6915,
+    "guardCertLiveDeliveryMs": 13400,
+    "poisonedAiRejectionMs": 17914,
+    "autoRollbackLatencyMs": 8106,
+    "geminiSynthesisLatencyMs": 1022,
+    "sandboxVerify4GateMs": 19286,
+    "explicitApprovalToLiveV2HotSwapMs": 17377,
+    "degraded4of5VerifyAndSignMs": 65016,
+    "watcherRecoveryCatchUpMs": 20605
+  },
+  "drills": {
+    "drill1_preExecZeroLossAndGuard": {
+      "passed": true,
+      "simulatedFundLoss": "0",
+      "preExecPreventedCount": 1,
+      "guardId": "guard-30ff96171bdc",
+      "wasmGuardSha256": "f5c738cfabdf3244285024b1f9164a8db40053bd0819951f90090b6217f69ac7"
+    },
+    "drill2_poisonedAiRejection": {
+      "passed": true,
+      "patchId": "patch-poisoned-ai-v030",
+      "status": "rejected",
+      "mintedCertCount": 0
+    },
+    "drill3_automaticCanaryRollback": {
+      "passed": true,
+      "faultyPatchId": "patch-canary-faulty-v99",
+      "aliceHotStandbySwapSucceeded": true,
+      "aliceHotStandbySwapAmountOut": "74704",
+      "restoredKernelVersion": 1,
+      "restoredKernelSha256": "a261c401a253d72b9a953a6e9b7253b110200786488dce19480a5af61d4895fc",
+      "autoRollbackCount": 1,
+      "prePatchGuardsRestored": true
+    },
+    "drill4_geminiExplicitApprovalAndFrostBlameRotation": {
+      "passed": true,
+      "crsEngine": "llm_crs_gemini_wasm_kernel",
+      "crsModel": "gemini-3.5-flash-lite",
+      "fallbackUsed": false,
+      "geminiInteractionId": null,
+      "geminiUsage": {
+        "total_tokens": 455,
+        "total_input_tokens": 335,
+        "input_tokens_by_modality": [
+          {
+            "modality": "text",
+            "tokens": 335
+          }
+        ],
+        "total_cached_tokens": 0,
+        "total_output_tokens": 120,
+        "total_tool_use_tokens": 0,
+        "total_thought_tokens": 0,
+        "initial_input_tokens": 335
+      },
+      "patchId": "patch-gemini-df1d5f1eb89f",
+      "kernelV2Sha256": "18ffd1fba398dca6e40ba8160fac7297ff693b9d701804996b822a1f745f5038",
+      "blamedCorruptWatcherPubKey": "ed006c22efc84881f63720bf38a2b5c97c1da8200197531fa53c6a5c16b53f90bd",
+      "frostBlamedSigners": [
+        {
+          "attempt": 0,
+          "id": "0100000000000000000000000000000000000000000000000000000000000000",
+          "pubKeyHex": "ed006c22efc84881f63720bf38a2b5c97c1da8200197531fa53c6a5c16b53f90bd",
+          "reason": "invalid_share"
+        }
+      ],
+      "rotatedHonestSignerCount": 4,
+      "postPatchExploitRejectedBy": "kernel_v2_wasm",
+      "targetKernelVersion": 2
+    },
+    "drill5_degraded4of5OutageAndCatchUp": {
+      "passed": true,
+      "stoppedContainer": "ew-v030-watcher-5",
+      "degradedSignerCount": 4,
+      "recoveredLclSeqNo": 50,
+      "recoveredStateHashMatchesCluster": true
+    }
+  },
+  "persistentUserClient": {
+    "totalSwapsExecuted": 5,
+    "failedSwaps": 0,
+    "disconnectCount": 0
+  },
+  "consensusIntegrity": {
+    "watchers": {
+      "nodeCount": 5,
+      "commonLedgerCount": 36,
+      "firstCommonSeq": 3,
+      "lastCommonSeq": 53,
+      "forksDetected": 0,
+      "postExecRunsByContainer": {
+        "ew-v030-watcher-1": 0,
+        "ew-v030-watcher-2": 0,
+        "ew-v030-watcher-3": 0,
+        "ew-v030-watcher-4": 0,
+        "ew-v030-watcher-5": 0
+      }
+    },
+    "targets": {
+      "nodeCount": 3,
+      "commonLedgerCount": 145,
+      "firstCommonSeq": 3,
+      "lastCommonSeq": 147,
+      "forksDetected": 0,
+      "postExecRunsByContainer": {
+        "ew-v030-target-1": 4,
+        "ew-v030-target-2": 4,
+        "ew-v030-target-3": 4
+      }
+    }
+  }
+}

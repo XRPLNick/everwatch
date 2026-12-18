@@ -5,7 +5,7 @@ const path = require('path');
 const { validateManifest } = require('./manifest');
 const { validateGuardSpec, evaluateGuards, computeEffectiveConfig } = require('./guard-vm');
 const { PoVRingBuffer } = require('./pov-ring-buffer');
-const { CERT_TYPES, verifyWatcherCertificate } = require('../src/crypto/frost');
+const { CERT_TYPES, verifyWatcherCertificate, verifyPatchApproval } = require('../src/crypto/frost');
 const { canonicalStringify, sha256Hex } = require('../src/core/canonical');
 const { auditCandidateWasmBinary, instantiateDeterministicWasm, hashActorIdI32, computeRouteBit } = require('../src/wasm');
 
@@ -43,6 +43,9 @@ function stageAtomicPostExecSwap({ stateDir, stagingDir, bundleFileName = 'index
     `# EverWatch deterministic Tier-3 hot-swap scheduled for lcl=${activateAtLcl} sha256=${expectedCodeHash}`,
     `STAGED=${JSON.stringify(stagedBundlePath)}`,
     `TARGET=${JSON.stringify(targetBundlePath)}`,
+    'if [ -f "$TARGET" ]; then',
+    '  cp -f "$TARGET" "${TARGET}.prev"',
+    'fi',
     'if [ -f "$STAGED" ]; then',
     '  cp -f "$STAGED" "$TARGET"',
     '  rm -f "$STAGED"',
@@ -53,7 +56,29 @@ function stageAtomicPostExecSwap({ stateDir, stagingDir, bundleFileName = 'index
     '',
   ].join('\n');
   fs.writeFileSync(postExecPath, script, { mode: 0o755 });
-  return { stagedBundlePath, postExecPath, targetBundlePath };
+  return { stagedBundlePath, postExecPath, targetBundlePath, prevBackupPath: `${targetBundlePath}.prev` };
+}
+
+function stageAtomicPostExecRollback({ stateDir, bundleFileName = 'kernel.wasm', reason = 'canary_trap', lclSeqNo = 0 }) {
+  const postExecPath = path.join(stateDir, 'post_exec.sh');
+  const targetBundlePath = path.join(stateDir, bundleFileName);
+  const prevBackupPath = `${targetBundlePath}.prev`;
+  const script = [
+    '#!/bin/sh',
+    'set -eu',
+    `# EverWatch deterministic automatic rollback at lcl=${lclSeqNo} reason=${reason}`,
+    `PREV=${JSON.stringify(prevBackupPath)}`,
+    `TARGET=${JSON.stringify(targetBundlePath)}`,
+    'if [ -f "$PREV" ]; then',
+    '  cp -f "$PREV" "$TARGET"',
+    'fi',
+    'if [ ! -f "../patch.cfg" ]; then',
+    '  rm -f "$0"',
+    'fi',
+    '',
+  ].join('\n');
+  fs.writeFileSync(postExecPath, script, { mode: 0o755 });
+  return { postExecPath, targetBundlePath, prevBackupPath };
 }
 
 /**
@@ -266,8 +291,26 @@ class EverWatchTargetAgent {
         return { ok: false, error: 'invalid_patched_code_hash' };
       }
 
+      if (this.manifest.patchApprovalPolicy === 'explicit_approval') {
+        const apprCheck = verifyPatchApproval(
+          cert.payload.explicitApproval,
+          this.manifest.patchApproverPubKeyHex,
+          {
+            appId: this.manifest.appId,
+            patchId: cert.payload.patchId,
+            patchedCodeHash,
+            bundleSha256: cert.payload.bundleSha256 || null,
+            tupleDigest: v.tupleDigest || null,
+          }
+        );
+        if (!apprCheck.ok) {
+          return { ok: false, error: `missing_or_invalid_explicit_patch_approval:${apprCheck.error}` };
+        }
+      }
+
       if (this.manifest.custodyMode === 'non_custodial') {
         const activateAtLcl = Number(cert.payload.activateAtLcl ?? curLcl + 1);
+        ew.prePatchGuardsBackup = JSON.parse(canonicalStringify(ew.activeGuards || {}));
         ew.pendingHotSwap = {
           certId,
           patchId: cert.payload.patchId,
@@ -275,6 +318,7 @@ class EverWatchTargetAgent {
           activateAtLcl,
           postPoVStateHash: v.postPoVStateHash,
           postShadowStateHash: v.postShadowStateHash,
+          ...(cert.payload.explicitApproval ? { explicitApprovalDigest: cert.payload.explicitApproval.digestHex } : {}),
           status: 'scheduled',
         };
         let staged = null;
@@ -356,6 +400,40 @@ class EverWatchTargetAgent {
           proposal,
         };
       }
+    } else if (cert.certType === CERT_TYPES.ROLLBACK) {
+      const bundleFileName = cert.payload.bundleFileName || 'kernel.wasm';
+      const reason = cert.payload.reason || 'quorum_rollback_cert';
+      let stagedRollback = null;
+      if (this.stateDir) {
+        stagedRollback = stageAtomicPostExecRollback({
+          stateDir: this.stateDir,
+          bundleFileName,
+          reason,
+          lclSeqNo: curLcl,
+        });
+      }
+      if (ew.prePatchGuardsBackup && typeof ew.prePatchGuardsBackup === 'object') {
+        ew.activeGuards = JSON.parse(canonicalStringify(ew.prePatchGuardsBackup));
+      }
+      if (ew.pendingHotSwap) {
+        ew.pendingHotSwap.status = 'rolled_back';
+        ew.pendingHotSwap.rolledBackAtLcl = curLcl;
+        ew.pendingHotSwap.rollbackReason = reason;
+      }
+      ew.lastRollback = {
+        certId,
+        reason,
+        bundleFileName,
+        rolledBackAtLcl: curLcl,
+      };
+      result = {
+        ok: true,
+        tier: 3,
+        action: 'rollback_staged',
+        bundleFileName,
+        reason,
+        stagedRollback,
+      };
     } else {
       return { ok: false, error: `unhandled_cert_type:${cert.certType}` };
     }
@@ -518,4 +596,5 @@ module.exports = {
   EverWatchTargetAgent,
   writePatchCfgUnlEviction,
   stageAtomicPostExecSwap,
+  stageAtomicPostExecRollback,
 };

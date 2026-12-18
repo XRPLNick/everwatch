@@ -230,8 +230,10 @@ class EverWatchLiveHpwsBridge {
   async prepareRound(ctx, broker, preState, config = {}) {
     const liveCfg = config.liveBridge || this.config.liveBridge || {};
     const nplTimeoutMs = Number(liveCfg.nplTimeoutMs || 6000);
+    const voteTimeoutMs = Number(liveCfg.voteTimeoutMs || Math.min(nplTimeoutMs, 2500));
     const probeTimeoutMs = Number(liveCfg.probeTimeoutMs || 2500);
     const sandboxTimeoutMs = Number(liveCfg.sandboxTimeoutMs || 8000);
+    const autoSynthesizePatches = liveCfg.autoSynthesizePatches !== false;
     const lclSeqNo = Number(ctx.lclSeqNo || 0);
 
     const elector = new LiveNplElector(ctx, { broker });
@@ -242,6 +244,8 @@ class EverWatchLiveHpwsBridge {
       return { nplObservations: [], frostBlamedWatchers: [], agreedGroupPubKeyHex: null };
     }
 
+    const myFaultMode = (preState.simulatedFaultsByWatcher && preState.simulatedFaultsByWatcher[elector.myPubKey]) || null;
+
     // 1. Ensure live 3-exchange RFC 9591 ed25519_FROST DKG is complete across all UNL Watchers
     const dkg = await ensureLiveWatcherFrostKeys({
       ctx,
@@ -249,6 +253,7 @@ class EverWatchLiveHpwsBridge {
       keyDir: this.keyDir,
       threshold: preState.quorumMin,
       timeoutMs: nplTimeoutMs,
+      statusTimeoutMs: Math.min(1500, voteTimeoutMs),
     });
 
     if (dkg.ready && dkg.keyPkg) {
@@ -280,141 +285,217 @@ class EverWatchLiveHpwsBridge {
     // 2. Independently probe each registered target and perform Tier-1 Guard or Tier-3 4-Gate Sandbox work
     const localGuardObs = [];
     const localPatchActions = [];
+    const localExternalPatchVotes = [];
 
-    for (const appId of targetIds) {
-      const target = preState.registeredTargets[appId];
-      const targetHosts = target.targetHosts || [];
-      if (targetHosts.length === 0) continue;
+    if (myFaultMode !== 'offline') {
+      // 2a. Independently verify any external CRS patch candidates awaiting 4-gate sandbox verification
+      const pendingExternalProps = Object.values(preState.patchProposals || {})
+        .filter(
+          (p) =>
+            p &&
+            p.status === 'pending_verification' &&
+            p.bundleBase64 &&
+            !(p.votesByWatcher && p.votesByWatcher[elector.myPubKey])
+        )
+        .sort((a, b) => (a.patchId < b.patchId ? -1 : 1));
 
-      const incidentsForApp = Object.values(preState.incidents || {})
-        .filter((inc) => inc.appId === appId)
-        .sort((a, b) => (a.incidentId < b.incidentId ? -1 : 1));
+      for (const prop of pendingExternalProps) {
+        const target = preState.registeredTargets[prop.appId];
+        if (!target || !Array.isArray(target.targetHosts) || target.targetHosts.length === 0) continue;
 
-      // Check if an already-confirmed incident is ready for Tier-3 Wasm patch + 4-gate verification
-      const patchDelayRounds = Math.max(0, Number(liveCfg.patchDelayRounds || 0));
-      const unpatchedIncident = incidentsForApp.find(
-        (inc) =>
-          inc.kind === 'class_a_exploit' &&
-          inc.status === 'confirmed' &&
-          (inc.patchIds || []).length === 0 &&
-          lclSeqNo >= Number(inc.confirmedAtLcl || 0) + patchDelayRounds
-      );
-
-      if (unpatchedIncident) {
-        const povCacheKey = `pov-${appId}-${unpatchedIncident.incidentKey}.json`;
+        const incident = prop.incidentId && preState.incidents ? preState.incidents[prop.incidentId] : null;
+        const povCacheKey = incident ? `pov-${prop.appId}-${incident.incidentKey}.json` : `pov-${prop.appId}-latest.json`;
         let povResp = readCacheJsonSafe(this.cacheDir, povCacheKey);
         if (!povResp) {
-          povResp = await this._fetchPovBundle(targetHosts, null, probeTimeoutMs);
+          povResp = await this._fetchPovBundle(target.targetHosts, null, probeTimeoutMs);
           if (povResp) writeCacheJsonAtomic(this.cacheDir, povCacheKey, povResp);
         }
+        if (!povResp || !povResp.bundle || !povResp.targetWorkspaceFiles) continue;
 
-        if (povResp && povResp.bundle && povResp.targetWorkspaceFiles) {
-          const synth = this.synthesizer.synthesizeWasmKernelPatch({
+        let tmpWsDir = null;
+        try {
+          tmpWsDir = materializeWorkspaceFiles(povResp.targetWorkspaceFiles);
+          const candidateBytes = Buffer.from(String(prop.bundleBase64), 'base64');
+          const ver = verifyCandidatePatchInSandbox({
+            targetWorkspaceDir: tmpWsDir,
+            targetEntryRel: 'index.js',
+            regressionVectors: povResp.regressionVectors || [],
+            patchFiles: { [prop.bundleFileName || 'kernel.wasm']: candidateBytes },
             reproducerBundle: povResp.bundle,
-            bundleFileName: 'kernel.wasm',
+            manifest: target.manifest,
+            timeoutMs: sandboxTimeoutMs,
           });
 
-          let tmpWsDir = null;
-          try {
-            tmpWsDir = materializeWorkspaceFiles(povResp.targetWorkspaceFiles);
-            const ver = verifyCandidatePatchInSandbox({
-              targetWorkspaceDir: tmpWsDir,
-              targetEntryRel: 'index.js',
-              regressionVectors: povResp.regressionVectors || [],
-              patchFiles: synth.patchFiles,
-              reproducerBundle: povResp.bundle,
-              manifest: target.manifest,
-              timeoutMs: sandboxTimeoutMs,
-            });
+          this.logger(
+            `4-gate external CRS sandbox app=${prop.appId} patch=${prop.patchId} ok=${ver.ok} gates=${ver.gatesPassed}` +
+            (ver.ok ? ` codeHash=${ver.patchedCodeHash.slice(0, 12)}` : ` failed=${ver.failedGate}:${ver.reason}`)
+          );
 
-            this.logger(
-              `4-gate wasm sandbox app=${appId} patch=${synth.patchId} ok=${ver.ok} gates=${ver.gatesPassed}` +
-              (ver.ok ? ` codeHash=${ver.patchedCodeHash.slice(0, 12)}` : ` failed=${ver.failedGate}:${ver.reason}`)
-            );
+          writeCacheJsonAtomic(this.cacheDir, `sandbox-${prop.patchId}.json`, {
+            lclSeqNo,
+            watcherPubKey: elector.myPubKey,
+            patchId: prop.patchId,
+            bundleSha256: prop.bundleSha256 || sha256Hex(candidateBytes),
+            verification: ver,
+          });
 
-            // Persist local sandbox proof log strictly outside contract_fs for diagnostics
-            writeCacheJsonAtomic(this.cacheDir, `sandbox-${synth.patchId}.json`, {
-              lclSeqNo,
-              watcherPubKey: elector.myPubKey,
-              patchId: synth.patchId,
-              bundleSha256: synth.bundleSha256,
-              verification: ver,
-            });
-
-            localPatchActions.push({
-              appId,
-              incidentId: unpatchedIncident.incidentId,
-              patchId: synth.patchId,
-              engine: synth.engine,
-              bundleFileName: synth.bundleFileName,
-              bundleSha256: synth.bundleSha256,
-              bundleBase64: synth.bundleBase64,
-              patchedCodeHash: ver.patchedCodeHash,
-              ok: Boolean(ver.ok),
-              gatesPassed: Number(ver.gatesPassed || 0),
-              failedGate: ver.failedGate || null,
-              postPoVStateHash: ver.postPoVStateHash || null,
-              postShadowStateHash: ver.postShadowStateHash || null,
-            });
-          } finally {
-            if (tmpWsDir) {
-              try { fs.rmSync(tmpWsDir, { recursive: true, force: true }); } catch {}
-            }
+          localExternalPatchVotes.push({
+            patchId: prop.patchId,
+            appId: prop.appId,
+            ok: Boolean(ver.ok),
+            gatesPassed: Number(ver.gatesPassed || 0),
+            failedGate: ver.failedGate || null,
+            patchedCodeHash: ver.patchedCodeHash || null,
+            postPoVStateHash: ver.postPoVStateHash || null,
+            postShadowStateHash: ver.postShadowStateHash || null,
+          });
+        } finally {
+          if (tmpWsDir) {
+            try { fs.rmSync(tmpWsDir, { recursive: true, force: true }); } catch {}
           }
         }
-        continue;
       }
 
-      // Otherwise poll live target hosts for new Class-A invariant violations
-      const pollResults = await this._pollTargetHosts(targetHosts, probeTimeoutMs);
-      const violated = pollResults.find(
-        (r) => r.ok && r.probe && r.probe.invariantReport && r.probe.invariantReport.ok === false
-      );
-      if (!violated) continue;
+      // 2b. Poll targets for Class-A exploits and (if autoSynthesizePatches enabled) synthesize deterministic Wasm patches
+      for (const appId of targetIds) {
+        const target = preState.registeredTargets[appId];
+        const targetHosts = target.targetHosts || [];
+        if (targetHosts.length === 0) continue;
 
-      const probe = violated.probe;
-      const firstViol = (probe.invariantReport.violations || [])[0] || {};
-      const invariantId = firstViol.id || 'solvency_violation';
-      const povResp = await this._fetchPovBundle(targetHosts, probe.lclSeqNo, probeTimeoutMs);
-      if (!povResp || !povResp.bundle) continue;
+        const incidentsForApp = Object.values(preState.incidents || {})
+          .filter((inc) => inc.appId === appId)
+          .sort((a, b) => (a.incidentId < b.incidentId ? -1 : 1));
 
-      const incidentKey = `live-${appId}-${invariantId}-${povResp.bundle.lclSeqNo}`;
-      const alreadyExists = incidentsForApp.some((inc) => inc.incidentKey === incidentKey);
-      if (alreadyExists) continue;
+        // Check if an already-confirmed incident is ready for autonomous deterministic Tier-3 Wasm patch + 4-gate verification
+        const patchDelayRounds = Math.max(0, Number(liveCfg.patchDelayRounds || 0));
+        const unpatchedIncident = autoSynthesizePatches
+          ? incidentsForApp.find(
+              (inc) =>
+                inc.kind === 'class_a_exploit' &&
+                inc.status === 'confirmed' &&
+                (inc.patchIds || []).length === 0 &&
+                lclSeqNo >= Number(inc.confirmedAtLcl || 0) + patchDelayRounds
+            )
+          : null;
 
-      writeCacheJsonAtomic(this.cacheDir, `pov-${appId}-${incidentKey}.json`, povResp);
+        if (unpatchedIncident) {
+          const povCacheKey = `pov-${appId}-${unpatchedIncident.incidentKey}.json`;
+          let povResp = readCacheJsonSafe(this.cacheDir, povCacheKey);
+          if (!povResp) {
+            povResp = await this._fetchPovBundle(targetHosts, null, probeTimeoutMs);
+            if (povResp) writeCacheJsonAtomic(this.cacheDir, povCacheKey, povResp);
+          }
 
-      // Anchor guard activation to Target cluster's LCL so it takes effect immediately on ingest!
-      const targetBaseLcl = Number(povResp.bundle.lclSeqNo ?? probe.lclSeqNo ?? 0);
-      const wasmGuard = this.synthesizer.synthesizeWasmGuard({
-        reproducerBundle: povResp.bundle,
-        manifest: target.manifest,
-        currentLcl: Math.max(0, targetBaseLcl - 1),
-      });
+          if (povResp && povResp.bundle && povResp.targetWorkspaceFiles) {
+            const synth = this.synthesizer.synthesizeWasmKernelPatch({
+              reproducerBundle: povResp.bundle,
+              bundleFileName: 'kernel.wasm',
+            });
 
-      localGuardObs.push({
-        type: 'watcher_probe_observation',
-        appId,
-        anomalyKind: 'class_a_exploit',
-        incidentKey,
-        invariantId,
-        faultCategory: povResp.bundle.faultCategory || invariantId,
-        reason: firstViol.detail || `Live invariant violation: ${invariantId}`,
-        guardSpec: wasmGuard.guardSpec,
-        wasmGuardBase64: wasmGuard.wasmGuardBase64,
-        wasmGuardSha256: wasmGuard.wasmGuardSha256,
-      });
+            let tmpWsDir = null;
+            try {
+              tmpWsDir = materializeWorkspaceFiles(povResp.targetWorkspaceFiles);
+              const ver = verifyCandidatePatchInSandbox({
+                targetWorkspaceDir: tmpWsDir,
+                targetEntryRel: 'index.js',
+                regressionVectors: povResp.regressionVectors || [],
+                patchFiles: synth.patchFiles,
+                reproducerBundle: povResp.bundle,
+                manifest: target.manifest,
+                timeoutMs: sandboxTimeoutMs,
+              });
+
+              this.logger(
+                `4-gate wasm sandbox app=${appId} patch=${synth.patchId} ok=${ver.ok} gates=${ver.gatesPassed}` +
+                (ver.ok ? ` codeHash=${ver.patchedCodeHash.slice(0, 12)}` : ` failed=${ver.failedGate}:${ver.reason}`)
+              );
+
+              writeCacheJsonAtomic(this.cacheDir, `sandbox-${synth.patchId}.json`, {
+                lclSeqNo,
+                watcherPubKey: elector.myPubKey,
+                patchId: synth.patchId,
+                bundleSha256: synth.bundleSha256,
+                verification: ver,
+              });
+
+              localPatchActions.push({
+                appId,
+                incidentId: unpatchedIncident.incidentId,
+                patchId: synth.patchId,
+                engine: synth.engine,
+                bundleFileName: synth.bundleFileName,
+                bundleSha256: synth.bundleSha256,
+                bundleBase64: synth.bundleBase64,
+                patchedCodeHash: ver.patchedCodeHash,
+                ok: Boolean(ver.ok),
+                gatesPassed: Number(ver.gatesPassed || 0),
+                failedGate: ver.failedGate || null,
+                postPoVStateHash: ver.postPoVStateHash || null,
+                postShadowStateHash: ver.postShadowStateHash || null,
+              });
+            } finally {
+              if (tmpWsDir) {
+                try { fs.rmSync(tmpWsDir, { recursive: true, force: true }); } catch {}
+              }
+            }
+          }
+          continue;
+        }
+
+        // Otherwise poll live target hosts for new Class-A invariant violations (including pre-exec prevented attacks!)
+        const pollResults = await this._pollTargetHosts(targetHosts, probeTimeoutMs);
+        const violated = pollResults.find(
+          (r) => r.ok && r.probe && r.probe.invariantReport && r.probe.invariantReport.ok === false
+        );
+        if (!violated) continue;
+
+        const probe = violated.probe;
+        const firstViol = (probe.invariantReport.violations || [])[0] || {};
+        const invariantId = firstViol.id || 'solvency_violation';
+        const povResp = await this._fetchPovBundle(targetHosts, probe.lclSeqNo, probeTimeoutMs);
+        if (!povResp || !povResp.bundle) continue;
+
+        const incidentKey = `live-${appId}-${invariantId}-${povResp.bundle.lclSeqNo}`;
+        const alreadyExists = incidentsForApp.some((inc) => inc.incidentKey === incidentKey);
+        if (alreadyExists) continue;
+
+        writeCacheJsonAtomic(this.cacheDir, `pov-${appId}-${incidentKey}.json`, povResp);
+
+        // Anchor guard activation to Target cluster's LCL so it takes effect immediately on ingest!
+        const targetBaseLcl = Number(povResp.bundle.lclSeqNo ?? probe.lclSeqNo ?? 0);
+        const wasmGuard = this.synthesizer.synthesizeWasmGuard({
+          reproducerBundle: povResp.bundle,
+          manifest: target.manifest,
+          currentLcl: Math.max(0, targetBaseLcl - 1),
+        });
+
+        localGuardObs.push({
+          type: 'watcher_probe_observation',
+          appId,
+          anomalyKind: 'class_a_exploit',
+          incidentKey,
+          invariantId,
+          faultCategory: povResp.bundle.faultCategory || invariantId,
+          reason: firstViol.detail || `Live invariant violation: ${invariantId}`,
+          guardSpec: wasmGuard.guardSpec,
+          wasmGuardBase64: wasmGuard.wasmGuardBase64,
+          wasmGuardSha256: wasmGuard.wasmGuardSha256,
+        });
+      }
     }
 
     // 3. Exchange round findings over live NPL and BFT-agree on the exact canonical observation set
     //    so EVERY Watcher container computes the exact same state.json & hpcore BLAKE3 stateHash!
     const roundVotes = await elector.vote(
       `ew-round-obs-${lclSeqNo}`,
-      {
-        guardObs: localGuardObs,
-        patchActions: localPatchActions,
-      },
-      { expected: elector.members.length, timeoutMs: nplTimeoutMs }
+      myFaultMode === 'offline'
+        ? undefined
+        : {
+            guardObs: localGuardObs,
+            patchActions: localPatchActions,
+            externalPatchVotes: localExternalPatchVotes,
+          },
+      { expected: elector.members.length, timeoutMs: voteTimeoutMs }
     );
 
     const agreedObservations = [];
@@ -435,7 +516,7 @@ class EverWatchLiveHpwsBridge {
       }
     }
 
-    // 3b. Aggregate 4-gate Patch proposals & verification votes via deterministic BFT supermajority
+    // 3b. Aggregate autonomous 4-gate Patch proposals & verification votes via deterministic BFT supermajority
     const patchByDigest = new Map();
     for (const v of roundVotes) {
       for (const act of (v.data && Array.isArray(v.data.patchActions) ? v.data.patchActions : [])) {
@@ -451,22 +532,45 @@ class EverWatchLiveHpwsBridge {
       }
     }
 
-    // Exchange 2 (Commit Barrier): every Watcher votes on the exact agreed bundle + full member list
-    // so that ALL containers feed bit-identical `nplObservations` into `processWatcherRound`!
+    // 3c. Aggregate external CRS candidate 4-gate verification votes via deterministic BFT supermajority
+    const extVoteByDigest = new Map();
+    for (const v of roundVotes) {
+      for (const ev of (v.data && Array.isArray(v.data.externalPatchVotes) ? v.data.externalPatchVotes : [])) {
+        const d = sha256Hex(canonicalStringify(ev));
+        if (!extVoteByDigest.has(d)) extVoteByDigest.set(d, { ev, voters: new Set() });
+        extVoteByDigest.get(d).voters.add(v.sender);
+      }
+    }
+    const agreedExternalPatchVotes = [];
+    for (const [d, entry] of [...extVoteByDigest.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+      if (entry.voters.size >= preState.quorumMin) {
+        agreedExternalPatchVotes.push({ digest: d, ev: entry.ev });
+      }
+    }
+
+    // Exchange 2 (Commit Barrier): every online Watcher votes on the exact agreed payload bundle
+    // (deterministic member set derived purely from consensus preState + UNL so WAN jitter / 4-of-5
+    // degraded quorum NEVER causes a stateHash split!).
+    const deterministicMembers = elector.members
+      .filter((pk) => !(preState.quarantinedWatchers && preState.quarantinedWatchers[pk]))
+      .filter((pk) => !(preState.simulatedFaultsByWatcher && preState.simulatedFaultsByWatcher[pk] === 'offline'))
+      .sort();
+
     const canonicalCommitCandidate = {
       guardObs: agreedGuardObs.map((x) => x.obs),
       patchActions: agreedPatchActions.map((x) => x.act),
-      quorumMembers: elector.members.slice().sort(),
+      externalPatchVotes: agreedExternalPatchVotes.map((x) => x.ev),
+      quorumMembers: deterministicMembers,
     };
     const commitVotes = await elector.vote(
       `ew-round-commit-${lclSeqNo}`,
-      canonicalCommitCandidate,
-      { expected: elector.members.length, timeoutMs: nplTimeoutMs }
+      myFaultMode === 'offline' ? undefined : canonicalCommitCandidate,
+      { expected: elector.members.length, timeoutMs: voteTimeoutMs }
     );
     const committed = bftAgree(commitVotes, preState.quorumMin);
 
     if (committed.agreed && committed.value) {
-      const members = committed.value.quorumMembers || elector.members;
+      const members = committed.value.quorumMembers || deterministicMembers;
       for (const obs of committed.value.guardObs || []) {
         for (const senderPubKey of members) {
           agreedObservations.push({ senderPubKey, body: obs });
@@ -505,6 +609,23 @@ class EverWatchLiveHpwsBridge {
           });
         }
       }
+      for (const ev of committed.value.externalPatchVotes || []) {
+        for (const senderPubKey of members) {
+          agreedObservations.push({
+            senderPubKey,
+            body: {
+              type: 'vote_patch_verification',
+              patchId: ev.patchId,
+              ok: ev.ok,
+              gatesPassed: ev.gatesPassed,
+              failedGate: ev.failedGate,
+              patchedCodeHash: ev.patchedCodeHash,
+              postPoVStateHash: ev.postPoVStateHash,
+              postShadowStateHash: ev.postShadowStateHash,
+            },
+          });
+        }
+      }
     }
 
     return {
@@ -520,9 +641,20 @@ class EverWatchLiveHpwsBridge {
     }
     const liveCfg = config.liveBridge || this.config.liveBridge || {};
     const nplTimeoutMs = Number(liveCfg.nplTimeoutMs || 6000);
+    const voteTimeoutMs = Number(liveCfg.voteTimeoutMs || Math.min(nplTimeoutMs, 2500));
     const deliverTimeoutMs = Number(liveCfg.deliverTimeoutMs || 5000);
     const lclSeqNo = Number(ctx.lclSeqNo || 0);
-    const myRank = this._keyPkg.rank;
+    const myPubKey = this._elector.myPubKey;
+    const myFaultMode = (nextState.simulatedFaultsByWatcher && nextState.simulatedFaultsByWatcher[myPubKey]) || null;
+
+    // Derive quarantined FROST IDs deterministically from nextState.quarantinedWatchers
+    const { ed25519_FROST } = require('@noble/curves/ed25519.js');
+    const quarantinedIds = [];
+    this._elector.members.forEach((pk, idx) => {
+      if (nextState.quarantinedWatchers && nextState.quarantinedWatchers[pk]) {
+        quarantinedIds.push(ed25519_FROST.Identifier.fromNumber(idx + 1));
+      }
+    });
 
     const signedList = [];
     for (const intent of certIntents) {
@@ -533,8 +665,10 @@ class EverWatchLiveHpwsBridge {
         certType: intent.certType,
         payload: intent.payload,
         lclSeqNo,
+        quarantinedIds,
         tag: intent.payload.certId,
-        timeoutMs: nplTimeoutMs,
+        timeoutMs: voteTimeoutMs,
+        faultMode: myFaultMode,
       });
 
       if (!signed.ok || !signed.certificate) {
@@ -542,14 +676,24 @@ class EverWatchLiveHpwsBridge {
         continue;
       }
 
+      if (signed.blamedSigners && signed.blamedSigners.length > 0) {
+        this.logger(
+          `FROST verifyShare blamed ${signed.blamedSigners.map((b) => b.pubKeyHex.slice(0, 12)).join(',')} ` +
+          `and rotated quorum for ${intent.payload.certId}`
+        );
+      }
+
       // Persist signed certificate outside contract_fs for audit/inspection
       writeCacheJsonAtomic(this.cacheDir, `certs/${intent.payload.certId}.json`, signed.certificate);
 
-      // Rank 1 Watcher delivers the signed certificate to the Target cluster over live wss://
-      // (HotPocket P2P consensus on Target cluster propagates the input to all 3 Target containers!)
+      // Lowest-ranked ACTIVE signer delivers the signed certificate to the Target cluster over live wss://
+      // (automatically fails over from Rank 1 to Rank 2 if Rank 1 is offline or blamed!)
       let delivery = { delivered: false, skippedByRank: true };
       const target = nextState.registeredTargets && nextState.registeredTargets[intent.payload.appId];
-      if (myRank === 1 && target && Array.isArray(target.targetHosts) && target.targetHosts.length > 0) {
+      const activeDeliverer = Array.isArray(signed.certificate.signerPubKeys) && signed.certificate.signerPubKeys.length > 0
+        ? signed.certificate.signerPubKeys.slice().sort()[0]
+        : null;
+      if (myPubKey && activeDeliverer === myPubKey && target && Array.isArray(target.targetHosts) && target.targetHosts.length > 0) {
         delivery = await this._deliverCertToTarget(target.targetHosts, signed.certificate, deliverTimeoutMs);
         this.logger(
           `delivered ${signed.certificate.certType} (${intent.payload.certId}) to ${intent.payload.appId}: ` +

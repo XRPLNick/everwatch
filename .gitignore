@@ -2,6 +2,9 @@ node_modules/
 dist/
 .local-cluster/
 .local-live-cluster/
+.local-v030-cluster/
+deploy/mainnet/out/
+.env*
 *.secret.json
 .everwatch-*
 *.log

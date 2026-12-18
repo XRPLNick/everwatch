@@ -179,6 +179,7 @@ function handleReadRequest(state, req, codeHash = null, extra = {}) {
       incidentCount: Object.keys(state.incidents || {}).length,
       patchCount: Object.keys(state.patchProposals || {}).length,
       quarantinedWatchers: state.quarantinedWatchers,
+      simulatedFaultsByWatcher: state.simulatedFaultsByWatcher || {},
       stateHash: sha256Hex(canonicalStringify(state)),
       codeHash,
     };
@@ -426,12 +427,21 @@ async function runHotPocketRound(ctx, {
           signatureHex: c.certificate.signatureHex,
           groupPubKeyHex: c.certificate.groupPubKeyHex,
           signerIds: c.certificate.signerIds,
+          signerPubKeys: c.certificate.signerPubKeys || [],
           lclSeqNo: Number(ctx.lclSeqNo || 0),
+          ...(Array.isArray(c.blamedSigners) && c.blamedSigners.length > 0 ? { blamedSigners: c.blamedSigners } : {}),
           ...(p.wasmGuardSha256 ? { wasmGuardSha256: p.wasmGuardSha256 } : {}),
           ...(p.bundleSha256 ? { bundleSha256: p.bundleSha256 } : {}),
           ...(p.patchedCodeHash ? { patchedCodeHash: p.patchedCodeHash } : {}),
           ...(p.verification ? { verification: p.verification } : {}),
         });
+        if (Array.isArray(c.blamedSigners) && c.blamedSigners.length > 0) {
+          for (const b of c.blamedSigners) {
+            const pk = String(b.pubKeyHex || '').trim().toLowerCase();
+            if (!pk) continue;
+            res.state.watcherBlameStrikes[pk] = Number(res.state.watcherBlameStrikes[pk] || 0) + 1;
+          }
+        }
       }
     }
   }

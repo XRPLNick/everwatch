@@ -1,7 +1,7 @@
 'use strict';
 
 const { canonicalStringify, sha256Hex } = require('./canonical');
-const { CERT_TYPES } = require('../crypto/frost');
+const { CERT_TYPES, verifyPatchApproval } = require('../crypto/frost');
 const { validateManifest } = require('../../sdk/manifest');
 const { validateGuardSpec } = require('../../sdk/guard-vm');
 
@@ -24,6 +24,7 @@ function createInitialWatcherState(config = {}) {
     mintedCertificates: [],
     watcherBlameStrikes: {},
     quarantinedWatchers: {},
+    simulatedFaultsByWatcher: {},
   };
 }
 
@@ -123,6 +124,137 @@ function processWatcherRound(prevState, {
       if (/^[0-9a-f]{64}$/.test(pk)) {
         state.watcherGroupPubKeyHex = pk;
         outputs.push({ ok: true, type: 'watcher_group_pubkey_set', groupPubKeyHex: pk });
+      }
+    } else if (inp.action === 'set_watcher_fault_mode') {
+      const pk = String(inp.watcherPubKey || '').trim().toLowerCase();
+      const mode = inp.faultMode === null || inp.faultMode === undefined ? null : String(inp.faultMode);
+      const validModes = new Set([null, 'offline', 'corrupt_round2', 'drop_round2']);
+      if (!state.simulatedFaultsByWatcher || typeof state.simulatedFaultsByWatcher !== 'object') {
+        state.simulatedFaultsByWatcher = {};
+      }
+      if (!pk || !validModes.has(mode)) {
+        outputs.push({ ok: false, type: 'watcher_fault_mode_rejected', error: 'invalid_watcher_or_fault_mode' });
+      } else {
+        if (mode === null) {
+          delete state.simulatedFaultsByWatcher[pk];
+        } else {
+          state.simulatedFaultsByWatcher[pk] = mode;
+        }
+        outputs.push({ ok: true, type: 'watcher_fault_mode_updated', watcherPubKey: pk, faultMode: mode });
+      }
+    } else if (inp.action === 'submit_crs_patch_candidate') {
+      const target = state.registeredTargets[inp.appId];
+      const patchId = String(inp.patchId || '').trim();
+      if (!target) {
+        outputs.push({ ok: false, type: 'crs_patch_candidate_rejected', error: 'unknown_app_id' });
+      } else if (!patchId || state.patchProposals[patchId]) {
+        outputs.push({ ok: false, type: 'crs_patch_candidate_rejected', error: 'missing_or_duplicate_patch_id', patchId });
+      } else if (!inp.bundleBase64 || typeof inp.bundleBase64 !== 'string') {
+        outputs.push({ ok: false, type: 'crs_patch_candidate_rejected', error: 'missing_bundle_base64', patchId });
+      } else {
+        state.patchProposals[patchId] = {
+          patchId,
+          appId: inp.appId,
+          incidentId: inp.incidentId || null,
+          proposerPubKey: 'external_crs',
+          source: 'external_crs',
+          engine: inp.engine || 'llm_crs_gemini_wasm_kernel',
+          patchedCodeHash: inp.patchedCodeHash ? String(inp.patchedCodeHash).toLowerCase() : null,
+          bundleSha256: inp.bundleSha256 ? String(inp.bundleSha256).toLowerCase() : null,
+          bundleBase64: String(inp.bundleBase64),
+          bundleFileName: inp.bundleFileName || 'kernel.wasm',
+          activateAtLcl: Number(inp.activateAtLcl ?? Number(lclSeqNo) + 2),
+          canaryClusterId: inp.canaryClusterId || null,
+          canaryVaultAddresses: inp.canaryVaultAddresses || {},
+          crsMetadata: inp.metadata && typeof inp.metadata === 'object' ? inp.metadata : null,
+          proposedAtLcl: Number(lclSeqNo),
+          status: 'pending_verification',
+          votesByWatcher: {},
+          verifiedTuple: null,
+          explicitApproval: null,
+          approvedCertId: null,
+        };
+        if (inp.incidentId && state.incidents[inp.incidentId] && !state.incidents[inp.incidentId].patchIds.includes(patchId)) {
+          state.incidents[inp.incidentId].patchIds.push(patchId);
+        }
+        outputs.push({
+          ok: true,
+          type: 'crs_patch_candidate_submitted',
+          patchId,
+          appId: inp.appId,
+          engine: state.patchProposals[patchId].engine,
+        });
+      }
+    } else if (inp.action === 'approve_verified_patch') {
+      const patchId = String(inp.patchId || '').trim();
+      const prop = state.patchProposals[patchId];
+      if (!prop || prop.status !== 'verified_awaiting_approval' || !prop.verifiedTuple) {
+        outputs.push({
+          ok: false,
+          type: 'patch_explicit_approval_rejected',
+          patchId,
+          error: !prop ? 'unknown_patch_id' : `invalid_patch_status:${prop.status}`,
+        });
+      } else {
+        const target = state.registeredTargets[prop.appId];
+        const expectedApprover = target?.manifest?.patchApproverPubKeyHex;
+        const check = verifyPatchApproval(inp.approval, expectedApprover, {
+          appId: prop.appId,
+          patchId: prop.patchId,
+          patchedCodeHash: prop.verifiedTuple.patchedCodeHash,
+          bundleSha256: prop.bundleSha256,
+          tupleDigest: prop.verifiedTuple.tupleDigest,
+        });
+        if (!check.ok) {
+          outputs.push({
+            ok: false,
+            type: 'patch_explicit_approval_rejected',
+            patchId,
+            error: check.error,
+          });
+        } else {
+          const certId = nextCertId(state, lclSeqNo, 'ew-patch');
+          prop.status = 'approved';
+          prop.approvedCertId = certId;
+          prop.approvedAtLcl = Number(lclSeqNo);
+          prop.explicitApproval = inp.approval;
+          const patchPayload = {
+            certId,
+            patchId: prop.patchId,
+            appId: prop.appId,
+            incidentId: prop.incidentId,
+            patchedCodeHash: prop.verifiedTuple.patchedCodeHash,
+            bundleSha256: prop.bundleSha256,
+            ...(prop.bundleBase64 ? { bundleBase64: prop.bundleBase64 } : {}),
+            bundleFileName: prop.bundleFileName,
+            activateAtLcl: Math.max(Number(prop.activateAtLcl), Number(lclSeqNo) + 1),
+            canaryClusterId: prop.canaryClusterId,
+            canaryVaultAddresses: prop.canaryVaultAddresses,
+            explicitApproval: inp.approval,
+            verification: {
+              gatesPassed: prop.verifiedTuple.gatesPassed,
+              quorumMatchingWatchers: prop.verifiedTuple.quorumMatchingWatchers,
+              postPoVStateHash: prop.verifiedTuple.postPoVStateHash,
+              postShadowStateHash: prop.verifiedTuple.postShadowStateHash,
+              tupleDigest: prop.verifiedTuple.tupleDigest,
+            },
+            issuedAtLcl: Number(lclSeqNo),
+            expiresAtLcl: Number(lclSeqNo) + Number(config.defaultGuardTtlRounds || 300),
+          };
+          certIntents.push({ certType: CERT_TYPES.PATCH, payload: patchPayload });
+          if (prop.incidentId && state.incidents[prop.incidentId]) {
+            state.incidents[prop.incidentId].status = 'patch_approved';
+          }
+          outputs.push({
+            ok: true,
+            type: 'patch_explicitly_approved',
+            patchId: prop.patchId,
+            appId: prop.appId,
+            certId,
+            approverPubKeyHex: check.approverPubKeyHex,
+            approvalDigestHex: check.digestHex,
+          });
+        }
       }
     }
   }
@@ -370,10 +502,6 @@ function processWatcherRound(prevState, {
 
     if (winningDigest && winningEntries) {
       const ref = winningEntries[0].vote;
-      const certId = nextCertId(state, lclSeqNo, 'ew-patch');
-      prop.status = 'approved';
-      prop.approvedCertId = certId;
-      prop.approvedAtLcl = Number(lclSeqNo);
 
       // Blame any watcher who submitted a contradictory ok:true tuple digest
       for (const [dig, list] of passByDigest.entries()) {
@@ -383,48 +511,81 @@ function processWatcherRound(prevState, {
         }
       }
 
-      const patchPayload = {
-        certId,
-        patchId: prop.patchId,
-        appId: prop.appId,
-        incidentId: prop.incidentId,
-        patchedCodeHash: ref.patchedCodeHash,
-        bundleSha256: prop.bundleSha256,
-        ...(prop.bundleBase64 ? { bundleBase64: prop.bundleBase64 } : {}),
-        bundleFileName: prop.bundleFileName,
-        activateAtLcl: Math.max(Number(prop.activateAtLcl), Number(lclSeqNo) + 1),
-        canaryClusterId: prop.canaryClusterId,
-        canaryVaultAddresses: prop.canaryVaultAddresses,
-        verification: {
+      if (target?.manifest?.patchApprovalPolicy === 'explicit_approval') {
+        prop.status = 'verified_awaiting_approval';
+        prop.verifiedAtLcl = Number(lclSeqNo);
+        prop.verifiedTuple = {
           gatesPassed: 4,
           quorumMatchingWatchers: winningEntries.length,
+          patchedCodeHash: ref.patchedCodeHash,
           postPoVStateHash: ref.postPoVStateHash,
           postShadowStateHash: ref.postShadowStateHash,
           tupleDigest: winningDigest,
-        },
-        issuedAtLcl: Number(lclSeqNo),
-        expiresAtLcl: Number(lclSeqNo) + Number(config.defaultGuardTtlRounds || 300),
-      };
-      certIntents.push({ certType: CERT_TYPES.PATCH, payload: patchPayload });
-      if (prop.incidentId && state.incidents[prop.incidentId]) {
-        state.incidents[prop.incidentId].status = 'patch_approved';
+        };
+        if (prop.incidentId && state.incidents[prop.incidentId]) {
+          state.incidents[prop.incidentId].status = 'patch_verified_awaiting_approval';
+        }
+        outputs.push({
+          type: 'patch_verified_awaiting_approval',
+          patchId: prop.patchId,
+          appId: prop.appId,
+          matchingWatchers: winningEntries.length,
+          patchedCodeHash: ref.patchedCodeHash,
+          postPoVStateHash: ref.postPoVStateHash,
+          postShadowStateHash: ref.postShadowStateHash,
+          tupleDigest: winningDigest,
+        });
+      } else {
+        const certId = nextCertId(state, lclSeqNo, 'ew-patch');
+        prop.status = 'approved';
+        prop.approvedCertId = certId;
+        prop.approvedAtLcl = Number(lclSeqNo);
+
+        const patchPayload = {
+          certId,
+          patchId: prop.patchId,
+          appId: prop.appId,
+          incidentId: prop.incidentId,
+          patchedCodeHash: ref.patchedCodeHash,
+          bundleSha256: prop.bundleSha256,
+          ...(prop.bundleBase64 ? { bundleBase64: prop.bundleBase64 } : {}),
+          bundleFileName: prop.bundleFileName,
+          activateAtLcl: Math.max(Number(prop.activateAtLcl), Number(lclSeqNo) + 1),
+          canaryClusterId: prop.canaryClusterId,
+          canaryVaultAddresses: prop.canaryVaultAddresses,
+          verification: {
+            gatesPassed: 4,
+            quorumMatchingWatchers: winningEntries.length,
+            postPoVStateHash: ref.postPoVStateHash,
+            postShadowStateHash: ref.postShadowStateHash,
+            tupleDigest: winningDigest,
+          },
+          issuedAtLcl: Number(lclSeqNo),
+          expiresAtLcl: Number(lclSeqNo) + Number(config.defaultGuardTtlRounds || 300),
+        };
+        certIntents.push({ certType: CERT_TYPES.PATCH, payload: patchPayload });
+        if (prop.incidentId && state.incidents[prop.incidentId]) {
+          state.incidents[prop.incidentId].status = 'patch_approved';
+        }
+        outputs.push({
+          type: 'patch_approved_quorum',
+          patchId: prop.patchId,
+          appId: prop.appId,
+          certId,
+          matchingWatchers: winningEntries.length,
+          patchedCodeHash: ref.patchedCodeHash,
+          postPoVStateHash: ref.postPoVStateHash,
+          postShadowStateHash: ref.postShadowStateHash,
+        });
       }
-      outputs.push({
-        type: 'patch_approved_quorum',
-        patchId: prop.patchId,
-        appId: prop.appId,
-        certId,
-        matchingWatchers: winningEntries.length,
-        patchedCodeHash: ref.patchedCodeHash,
-        postPoVStateHash: ref.postPoVStateHash,
-        postShadowStateHash: ref.postShadowStateHash,
-      });
     } else if (failVoters.length >= reqQuorum) {
       prop.status = 'rejected';
       prop.rejectedAtLcl = Number(lclSeqNo);
       const isMalicious = maliciousGateFailCount >= Math.ceil(reqQuorum / 2);
       const blameReason = isMalicious ? 'malicious_patch_rejected_gate1' : 'invalid_patch_rejected';
-      applyBlameStrike(state, prop.proposerPubKey, blameReason, lclSeqNo, config, outputs);
+      if (prop.source !== 'external_crs' && prop.proposerPubKey && (validUnlSet.size === 0 || validUnlSet.has(prop.proposerPubKey))) {
+        applyBlameStrike(state, prop.proposerPubKey, blameReason, lclSeqNo, config, outputs);
+      }
       outputs.push({
         type: 'patch_rejected_quorum',
         patchId: prop.patchId,

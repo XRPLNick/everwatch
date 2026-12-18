@@ -1,16 +1,70 @@
-# Live 8-Container C++ `hpcore 0.6.4` Self-Healing Proof
+# Live 8-Container C++ `hpcore 0.6.4` Self-Healing Proofs (`v0.2.0` & `v0.3.0`)
 
-Every live WebSocket swap, exploit breach, Tier-1 compiled WebAssembly guard block, 5-container OS-isolated 4-gate sandbox verification, `4-of-5` RFC 9591 `ed25519_FROST` certificate co-signature, and atomic `post_exec.sh` `.wasm` binary hot-swap below was executed end-to-end across **8 real C++ HotPocket `hpcore 0.6.4` containers** (`5` EverWatch Watcher containers + `3` Protected Target App containers) using the official Evernode Sashimono runtime image (`docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20`, `Node v20.4.0`).
+Every live WebSocket swap, exploit attempt, pre-execution invariant prevention, Tier-1 compiled WebAssembly guard block, 5-container OS-isolated 4-gate sandbox verification, `4-of-5` RFC 9591 `ed25519_FROST` certificate co-signature, live Gemini Interactions API synthesis, explicit Ed25519 approval, automatic Canary rollback, `5 → 4 → 5` container outage recovery, and atomic `post_exec.sh` `.wasm` binary hot-swap below was executed end-to-end across **8 real C++ HotPocket `hpcore 0.6.4` containers** (`5` EverWatch Watcher containers + `3` Protected Target App containers) using the official Evernode Sashimono runtime image (`docker.io/evernode/sashimono:hp.latest-ubt.20.04-njs.20`, `Node v20.4.0`).
 
-Full machine-readable, secret-free JSON receipt:
-- **8-Container Live Wasm Self-Healing Proof:** [`proofs/hpcore-8container-live-wasm-self-healing-proof.json`](../proofs/hpcore-8container-live-wasm-self-healing-proof.json) (`startedAt: 2026-12-17T22:52:55.088Z`, `completedAt: 2026-12-17T22:55:12.506Z`, runtime: `podman`)
+Full machine-readable, secret-free JSON receipts:
+- **`v0.3.0` Local 8-Container Rehearsal & Benchmark Suite:** [`proofs/local-8container-v030-rehearsal-benchmarks.json`](../proofs/local-8container-v030-rehearsal-benchmarks.json) (`startedAt: 2026-12-17T23:55:09.642Z`, `completedAt: 2026-12-18T00:00:50.760Z`, environment: `local_podman_hpcore_0.6.4_rehearsal`)
+- **`v0.2.0` Baseline 8-Container Self-Healing Proof:** [`proofs/hpcore-8container-live-wasm-self-healing-proof.json`](../proofs/hpcore-8container-live-wasm-self-healing-proof.json) (`startedAt: 2026-12-17T22:52:55.088Z`, `completedAt: 2026-12-17T22:55:12.506Z`, runtime: `podman`)
 
-> [!NOTE]
-> This proof runs real C++ `hpcore 0.6.4`, real TLS `wss://`, real P2P HotPocket NPL, real `ed25519_FROST` cryptography, real `node --experimental-permission` OS sandboxes, and real FUSE `hpfs` `post_exec.sh` atomic `.wasm` binary swaps across 8 local Podman containers (`0 EVR` spent). Multi-host Evernode Mainnet WAN deployment proofs across disjoint public BGP ASNs remain a separate milestone.
+> [!IMPORTANT]
+> **Honest Environment Distinction (Local Rehearsal vs. Evernode Mainnet WAN)** — Both JSON proofs above were executed on **8 local Podman containers running real C++ `hpcore 0.6.4`** (`0 EVR` spent; Drill 4 in `v0.3.0` called the live Google Gemini Interactions API over HTTPS). They are **NOT** Evernode Mainnet WAN proofs. A separate public receipt (`proofs/mainnet-8host-v030-proof.json`) is generated strictly by running `npm run mainnet:deploy` followed by `npm run mainnet:prove` across **8 genuinely independent Evernode Mainnet hosts** (8 distinct BGP ASNs, `/16` subnets, and root domains) after funding the fresh dedicated Xahau Mainnet lease wallet.
 
 ---
 
-## 1. 8-Container Live `hpcore 0.6.4` Topology
+## `v0.3.0` 8-Container Live `hpcore 0.6.4` Rehearsal Benchmarks
+
+Executed via `npm run deploy:local:v030` across `5` Watcher containers (`4-of-5` / `80%` BFT, group public key `1ffc2b6d8bd7fc5fbcf4a31ecfcefb3cb00d58c413628ea1aeda244b9cd6ce2b`) and `3` Protected Target containers (`2-of-3` / `66%` BFT, `preExecutionProtection: true`, `patchApprovalPolicy: "explicit_approval"`, `canaryWindowRounds: 25`):
+
+### Measured End-to-End Latencies
+
+| Benchmark Metric | Measured Latency | Verified Outcome |
+|---|---:|---|
+| `5/5` Live NPL RFC 9591 `ed25519_FROST` DKG | `31,418 ms` | Unanimous group key across 5 containers |
+| **Drill 1:** First-Transaction Pre-Execution Prevention | `6,915 ms` | Exploit packet `#1` rejected pre-commit; **`0` simulated fund loss** |
+| **Drill 1:** Autonomous `4-of-5` FROST `guard.wasm` Delivery | `13,400 ms` | `guard-30ff96171bdc` live on `3/3` Targets (`sha256: f5c738cf…69ac7`) |
+| **Drill 2:** Poisoned AI Wasm Rejection (`5/5` OS Sandboxes) | `17,914 ms` | Un-metered loop Wasm unanimously rejected; **`0` `PATCH_CERT` minted** |
+| **Drill 3:** Automatic Canary Rollback + Hot-Standby Failover | `8,106 ms` | Faulty `v99` trapped on Alice's `75,000 EVR` swap; **swap STILL succeeded (`out=74,704`)** via `kernel.wasm.prev`; `3/3` Targets restored `v1` + `guard.wasm` |
+| **Drill 4:** Live Gemini Interactions API Synthesis (`gemini-3.5-flash-lite`) | `1,022 ms` | `fallbackUsed: false`, `455` total tokens (`335` in / `120` out) → `kernel.wasm v2` (`sha256: 18ffd1fb…5038`) |
+| **Drill 4:** `5/5` Independent 4-Gate OS Sandbox Verification | `19,286 ms` | Halted in `verified_awaiting_approval` until cryptographic Ed25519 sign-off |
+| **Drill 4:** Explicit Approval → `corrupt_round2` Blame Rotation → Live `v2` Swap | `17,377 ms` | `FROST.verifyShare` blamed corrupt Rank-1 share (`ed006c22efc848…`), rotated to 4 honest watchers, Rank-2 delivered `PATCH_CERT`, `3/3` Targets swapped to `v2` |
+| **Drill 5:** Real Outage (`5 → 4`) Degraded `4-of-5` Verify + FROST Sign | `65,016 ms` | `ew-v030-watcher-5` stopped (`podman stop`); remaining 4 Watchers verified & co-signed `PATCH_CERT` (`signerIds: 4`) |
+| **Drill 5:** Watcher Recovery Catch-Up (`4 → 5` via `hpfs`) | `20,605 ms` | Restarted `ew-v030-watcher-5` converged to identical `stateHash` at `lcl=50` |
+
+### Continuity & Consensus Integrity (`v0.3.0` Rehearsal)
+
+- **Persistent User WebSocket (`aliceClient`):** `5/5` legitimate swaps succeeded, **`0` failed swaps**, **`0` WebSocket disconnects** across 4 live `post_exec.sh` `.wasm` binary swaps (`v1 → v99 → v1 → v2 → degraded-v2`).
+- **Watcher Cluster (`5` containers):** `36` unanimous 5/5 ledgers (`lcl:3..53`), **`0` BLAKE3 `stateHash` forks**.
+- **Target Cluster (`3` containers):** `145` unanimous 3/3 ledgers (`lcl:3..147`), `4` verified `post_exec.sh` executions on each of the 3 containers, **`0` BLAKE3 `stateHash` forks**.
+
+---
+
+## Staged Evernode Mainnet `v0.3.0` Workflow (8 Independent Hosts)
+
+```bash
+GEMINI_API_KEY="<local-only-key>" npm run mainnet:init   # Fresh dedicated 0o600 Xahau wallet + local 0o600 Gemini store
+npm run mainnet:preflight                                # Live Xahau Registry scan for 8 distinct BGP ASNs (0 EVR spent)
+npm run mainnet:deploy                                   # Acquire 8 inbound-verified ASN-disjoint leases, lock 80%/66% BFT, 5/5 WAN DKG
+npm run mainnet:prove                                    # Execute all v0.3.0 drills live on Mainnet -> proofs/mainnet-8host-v030-proof.json
+npm run mainnet:teardown                                 # Terminate all 8 URIToken leases and reclaim 1.60 XAH refundable reserves
+```
+
+> [!NOTE]
+> The Gemini API key is kept strictly local (`0o600` git-ignored `deploy/mainnet/out/.gemini-secret.json`) and is **never** bundled into Sashimono ZIPs uploaded to third-party Evernode hosts. Untrusted AI candidates are submitted via `submit_crs_patch_candidate` and must independently pass all 4 OS-sandboxed gates across the Watcher quorum plus an explicit Ed25519 `approve_verified_patch` signature verified by both Watchers and Targets.
+
+---
+
+## Honest Architectural Limitations
+
+1. **Pre-execution invariant coverage:** The speculative copy-on-write pre-execution gate blocks exploits on packet `#1` with `0` simulated fund loss only when the attack violates an invariant declared in `checkTargetInvariants`. Logic bugs that preserve declared invariants still require runtime telemetry, anomaly detection, or post-facto PoV capture.
+2. **Round-boundary `.wasm` hot-swapping (not mid-instruction injection):** HotPocket `post_exec.sh` atomically swaps `kernel.wasm` between consensus rounds (`~2–3 s` round boundary) without dropping client WebSockets; it is not live mid-instruction machine-code patching.
+3. **Process/V8 isolation vs. hardware microVMs:** Candidate patch verification runs inside zero-dependency `node --permission` / `--experimental-permission` child processes (blocking `net`, `child`, `worker`, and unauthorized `fs` with `SIGKILL` timeout) alongside zero-import fuel-metered WebAssembly auditing. Hardware VM/TEE isolation requires deploying watchers on Safe Enclave or Kata-hardened Evernode hosts.
+4. **AI synthesis trust boundary:** Gemini (`gemini-3.5-flash-lite` via `/v1/interactions`) runs strictly off-consensus and off-host to propose bounded declarative parameters compiled into deterministic Wasm, with automatic deterministic fallback on timeout, error, or unsafe bounds. AI output has zero unilateral deployment authority and cannot bypass the 5-Watcher 4-gate sandbox or the explicit Ed25519 approval gate.
+
+---
+
+## `v0.2.0` Baseline 8-Container Proof Details
+
+### 1. 8-Container Live `hpcore 0.6.4` Topology
 
 ### EverWatch Watcher Cluster (`5` Containers · `4-of-5` / `80%` BFT · RFC 9591 `ed25519_FROST`)
 Live 3-exchange encrypted NPL DKG Group Public Key (`groupPubKeyHex`):

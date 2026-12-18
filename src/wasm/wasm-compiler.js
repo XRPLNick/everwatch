@@ -486,8 +486,20 @@ function compileGuardSpecToWasm(guardSpec, manifest, { maxFuel = 2000 } = {}) {
  * guards are enforced natively inside the WebAssembly bytecode while preserving bit-identical outputs
  * for all legitimate swaps.
  */
-function compileSwapKernelWasm({ patched = false, maxFuel = 2000 } = {}) {
-  const version = patched ? 2 : 1;
+function compileSwapKernelWasm({ patched = false, maxFuel = 2000, patchSpec = null } = {}) {
+  const isPatched = Boolean(patched || patchSpec);
+  const version = isPatched ? 2 : 1;
+
+  // Declarative patch bounds (used both by deterministic CRS and Gemini Interactions API CRS)
+  const spec = isPatched
+    ? {
+        minAmountIn: parseBigIntBoundedI64(patchSpec?.minAmountIn ?? 1n),
+        maxAmountIn: parseBigIntBoundedI64(patchSpec?.maxAmountIn ?? 1000000000000000n),
+        minAllowedMinOut: parseBigIntBoundedI64(patchSpec?.minAllowedMinOut ?? 0n),
+        requirePositiveReserves: patchSpec?.requirePositiveReserves !== false,
+        requireStrictReserveCeiling: patchSpec?.requireStrictReserveCeiling !== false,
+      }
+    : null;
 
   // Function types:
   //   0: reset_fuel(i32) -> ()
@@ -536,31 +548,43 @@ function compileSwapKernelWasm({ patched = false, maxFuel = 2000 } = {}) {
     OP.END
   );
 
-  if (patched) {
-    // 1. amountIn <= 0 => reject
+  if (isPatched && spec) {
+    // 1. amountIn < spec.minAmountIn (e.g. amountIn <= 0 when minAmountIn === 1) => reject
+    if (spec.minAmountIn === 1n) {
+      swapCode.push(
+        OP.LOCAL_GET, ...encodeU32Leb(0),
+        OP.I64_CONST, ...encodeS64Leb(0n),
+        OP.I64_LE_S,
+        OP.IF, BLOCKTYPE_VOID,
+        OP.I64_CONST, ...encodeS64Leb(-1n),
+        OP.RETURN,
+        OP.END
+      );
+    } else {
+      swapCode.push(
+        OP.LOCAL_GET, ...encodeU32Leb(0),
+        OP.I64_CONST, ...encodeS64Leb(spec.minAmountIn),
+        OP.I64_LT_S,
+        OP.IF, BLOCKTYPE_VOID,
+        OP.I64_CONST, ...encodeS64Leb(-1n),
+        OP.RETURN,
+        OP.END
+      );
+    }
+    // 2. amountIn > spec.maxAmountIn => reject (overflow protection)
     swapCode.push(
       OP.LOCAL_GET, ...encodeU32Leb(0),
-      OP.I64_CONST, ...encodeS64Leb(0n),
-      OP.I64_LE_S,
-      OP.IF, BLOCKTYPE_VOID,
-      OP.I64_CONST, ...encodeS64Leb(-1n),
-      OP.RETURN,
-      OP.END
-    );
-    // 2. amountIn > 1e15 => reject (overflow protection)
-    swapCode.push(
-      OP.LOCAL_GET, ...encodeU32Leb(0),
-      OP.I64_CONST, ...encodeS64Leb(1000000000000000n),
+      OP.I64_CONST, ...encodeS64Leb(spec.maxAmountIn),
       OP.I64_GT_S,
       OP.IF, BLOCKTYPE_VOID,
       OP.I64_CONST, ...encodeS64Leb(-1n),
       OP.RETURN,
       OP.END
     );
-    // 3. minAmountOut < 0 => reject
+    // 3. minAmountOut < spec.minAllowedMinOut => reject
     swapCode.push(
       OP.LOCAL_GET, ...encodeU32Leb(1),
-      OP.I64_CONST, ...encodeS64Leb(0n),
+      OP.I64_CONST, ...encodeS64Leb(spec.minAllowedMinOut),
       OP.I64_LT_S,
       OP.IF, BLOCKTYPE_VOID,
       OP.I64_CONST, ...encodeS64Leb(-1n),
@@ -568,19 +592,21 @@ function compileSwapKernelWasm({ patched = false, maxFuel = 2000 } = {}) {
       OP.END
     );
     // 4. reserveIn <= 0 || reserveOut <= 0 => reject
-    swapCode.push(
-      OP.LOCAL_GET, ...encodeU32Leb(2),
-      OP.I64_CONST, ...encodeS64Leb(0n),
-      OP.I64_LE_S,
-      OP.LOCAL_GET, ...encodeU32Leb(3),
-      OP.I64_CONST, ...encodeS64Leb(0n),
-      OP.I64_LE_S,
-      OP.I32_OR,
-      OP.IF, BLOCKTYPE_VOID,
-      OP.I64_CONST, ...encodeS64Leb(-1n),
-      OP.RETURN,
-      OP.END
-    );
+    if (spec.requirePositiveReserves) {
+      swapCode.push(
+        OP.LOCAL_GET, ...encodeU32Leb(2),
+        OP.I64_CONST, ...encodeS64Leb(0n),
+        OP.I64_LE_S,
+        OP.LOCAL_GET, ...encodeU32Leb(3),
+        OP.I64_CONST, ...encodeS64Leb(0n),
+        OP.I64_LE_S,
+        OP.I32_OR,
+        OP.IF, BLOCKTYPE_VOID,
+        OP.I64_CONST, ...encodeS64Leb(-1n),
+        OP.RETURN,
+        OP.END
+      );
+    }
   }
 
   // amountInWithFee = (amountIn * 9970) / 10000
@@ -611,7 +637,7 @@ function compileSwapKernelWasm({ patched = false, maxFuel = 2000 } = {}) {
     OP.END
   );
 
-  if (patched) {
+  if (isPatched && spec && spec.requirePositiveReserves) {
     // amountInWithFee <= 0 || denom <= 0 => reject
     swapCode.push(
       OP.LOCAL_GET, ...encodeU32Leb(5),
@@ -649,7 +675,7 @@ function compileSwapKernelWasm({ patched = false, maxFuel = 2000 } = {}) {
     OP.END
   );
 
-  if (patched) {
+  if (isPatched && spec && spec.requireStrictReserveCeiling) {
     // Solvency check: amountOut <= 0 || amountOut >= reserveOut => -1
     swapCode.push(
       OP.LOCAL_GET, ...encodeU32Leb(7),
@@ -695,7 +721,177 @@ function compileSwapKernelWasm({ patched = false, maxFuel = 2000 } = {}) {
     wasmBase64: Buffer.from(wasmBytes).toString('base64'),
     sha256,
     version,
-    patched: Boolean(patched),
+    patched: isPatched,
+    patchSpec: spec
+      ? {
+          minAmountIn: spec.minAmountIn.toString(),
+          maxAmountIn: spec.maxAmountIn.toString(),
+          minAllowedMinOut: spec.minAllowedMinOut.toString(),
+          requirePositiveReserves: spec.requirePositiveReserves,
+          requireStrictReserveCeiling: spec.requireStrictReserveCeiling,
+        }
+      : null,
+  };
+}
+
+/**
+ * Compiles a Gate-1-compliant canary-faulty swap kernel (`kernel_version() -> 99`)
+ * with a latent fuel-exhaustion defect: for inputs `< trapAtOrAboveAmountIn` (default `60000n`)
+ * it behaves like a patched `v2` kernel (passing static PoV & `50000` regression tests),
+ * while for any live swap `>= trapAtOrAboveAmountIn` it deterministically exceeds the runtime
+ * `2000` fuel ceiling (`2500`), triggering a Wasm fuel trap during the Canary Window so live
+ * automatic rollback to `kernel.wasm.prev` + hot-standby failover can be proven without forks.
+ * Pass `trapAtOrAboveAmountIn: 1n` to trigger immediately on the activation-round canary probe.
+ */
+function compileCanaryFaultyKernelWasm({ runtimeFuelBudget = 2000, trapAtOrAboveAmountIn = 60000n } = {}) {
+  const version = 99;
+  const excessiveCharge = Math.max(2001, Number(runtimeFuelBudget || 2000) + 500);
+  const trapThreshold = parseBigIntBoundedI64(trapAtOrAboveAmountIn);
+
+  const types = [
+    encodeFuncType([VALTYPE.i32], []),
+    encodeFuncType([], [VALTYPE.i32]),
+    encodeFuncType([VALTYPE.i64, VALTYPE.i64, VALTYPE.i64, VALTYPE.i64, VALTYPE.i64], [VALTYPE.i64]),
+  ];
+  const globals = [
+    [VALTYPE.i32, 0x01, OP.I32_CONST, ...encodeS32Leb(runtimeFuelBudget), OP.END],
+  ];
+  const resetFuelBody = encodeFuncBody([], [
+    OP.LOCAL_GET, ...encodeU32Leb(0),
+    OP.GLOBAL_SET, ...encodeU32Leb(0),
+  ]);
+  const kernelVersionBody = encodeFuncBody([], [
+    ...emitFuelCharge(1),
+    OP.I32_CONST, ...encodeS32Leb(version),
+  ]);
+
+  const swapCode = [...emitFuelCharge(25)];
+
+  // Latent production defect: if amountIn >= trapThreshold, exhaust fuel deterministically!
+  swapCode.push(
+    OP.LOCAL_GET, ...encodeU32Leb(0),
+    OP.I64_CONST, ...encodeS64Leb(trapThreshold),
+    OP.I64_GE_S,
+    OP.IF, BLOCKTYPE_VOID,
+    ...emitFuelCharge(excessiveCharge),
+    OP.END
+  );
+
+  // Below threshold: enforce strict v2 solvency checks so PoV & 50000 regression vectors pass
+  swapCode.push(
+    OP.LOCAL_GET, ...encodeU32Leb(0),
+    OP.LOCAL_GET, ...encodeU32Leb(4),
+    OP.I64_GT_S,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    OP.LOCAL_GET, ...encodeU32Leb(0),
+    OP.I64_CONST, ...encodeS64Leb(0n),
+    OP.I64_LE_S,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    OP.LOCAL_GET, ...encodeU32Leb(1),
+    OP.I64_CONST, ...encodeS64Leb(0n),
+    OP.I64_LT_S,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    OP.LOCAL_GET, ...encodeU32Leb(2),
+    OP.I64_CONST, ...encodeS64Leb(0n),
+    OP.I64_LE_S,
+    OP.LOCAL_GET, ...encodeU32Leb(3),
+    OP.I64_CONST, ...encodeS64Leb(0n),
+    OP.I64_LE_S,
+    OP.I32_OR,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    // amountInWithFee = (amountIn * 9970) / 10000
+    OP.LOCAL_GET, ...encodeU32Leb(0),
+    OP.I64_CONST, ...encodeS64Leb(9970n),
+    OP.I64_MUL,
+    OP.I64_CONST, ...encodeS64Leb(10000n),
+    OP.I64_DIV_S,
+    OP.LOCAL_SET, ...encodeU32Leb(5),
+
+    // denom = reserveIn + amountInWithFee
+    OP.LOCAL_GET, ...encodeU32Leb(2),
+    OP.LOCAL_GET, ...encodeU32Leb(5),
+    OP.I64_ADD,
+    OP.LOCAL_SET, ...encodeU32Leb(6),
+
+    OP.LOCAL_GET, ...encodeU32Leb(6),
+    OP.I64_EQZ,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    // amountOut = (amountInWithFee * reserveOut) / denom
+    OP.LOCAL_GET, ...encodeU32Leb(5),
+    OP.LOCAL_GET, ...encodeU32Leb(3),
+    OP.I64_MUL,
+    OP.LOCAL_GET, ...encodeU32Leb(6),
+    OP.I64_DIV_S,
+    OP.LOCAL_SET, ...encodeU32Leb(7),
+
+    OP.LOCAL_GET, ...encodeU32Leb(7),
+    OP.LOCAL_GET, ...encodeU32Leb(1),
+    OP.I64_LT_S,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    OP.LOCAL_GET, ...encodeU32Leb(7),
+    OP.I64_CONST, ...encodeS64Leb(0n),
+    OP.I64_LE_S,
+    OP.LOCAL_GET, ...encodeU32Leb(7),
+    OP.LOCAL_GET, ...encodeU32Leb(3),
+    OP.I64_GE_S,
+    OP.I32_OR,
+    OP.IF, BLOCKTYPE_VOID,
+    OP.I64_CONST, ...encodeS64Leb(-1n),
+    OP.RETURN,
+    OP.END,
+
+    OP.LOCAL_GET, ...encodeU32Leb(7)
+  );
+
+  const faultySwapBody = encodeFuncBody([[3, VALTYPE.i64]], swapCode);
+  const exports = [
+    [...encodeStr('fuel_remaining'), 0x03, ...encodeU32Leb(0)],
+    [...encodeStr('reset_fuel'), 0x00, ...encodeU32Leb(0)],
+    [...encodeStr('kernel_version'), 0x00, ...encodeU32Leb(1)],
+    [...encodeStr('compute_swap'), 0x00, ...encodeU32Leb(2)],
+  ];
+  const wasmBytes = buildModuleBytes({
+    types,
+    funcTypeIndices: [0, 1, 2],
+    globals,
+    exports,
+    bodies: [resetFuelBody, kernelVersionBody, faultySwapBody],
+  });
+  if (!WebAssembly.validate(wasmBytes)) {
+    throw new Error('compileCanaryFaultyKernelWasm: generated Wasm binary failed WebAssembly.validate()');
+  }
+  const sha256 = crypto.createHash('sha256').update(wasmBytes).digest('hex');
+  return {
+    wasmBytes: Buffer.from(wasmBytes),
+    wasmBase64: Buffer.from(wasmBytes).toString('base64'),
+    sha256,
+    version,
+    canaryFaulty: true,
+    trapAtOrAboveAmountIn: trapThreshold.toString(),
   };
 }
 
@@ -855,6 +1051,7 @@ module.exports = {
   computeRouteBit,
   compileGuardSpecToWasm,
   compileSwapKernelWasm,
+  compileCanaryFaultyKernelWasm,
   compileInfiniteLoopMaliciousWasm,
   compileFloatNondeterministicWasm,
   compileHostImportMaliciousWasm,

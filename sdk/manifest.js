@@ -2,6 +2,7 @@
 
 const VALID_CUSTODY_MODES = new Set(['non_custodial', 'zero_admin_vault']);
 const VALID_CAP_DIRECTIONS = new Set(['lower_only', 'raise_only']);
+const VALID_PATCH_APPROVAL_POLICIES = new Set(['autonomous_quorum', 'explicit_approval']);
 const DEFAULT_HEIR_NOTICE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 function isValidBigIntLike(v) {
@@ -97,6 +98,30 @@ function validateManifest(manifest) {
     throw new Error('zero_admin_vault custodyMode requires heirNoticeWindowMs >= 60000');
   }
 
+  const patchApprovalPolicy = manifest.patchApprovalPolicy || 'autonomous_quorum';
+  if (!VALID_PATCH_APPROVAL_POLICIES.has(patchApprovalPolicy)) {
+    throw new Error(`Invalid manifest.patchApprovalPolicy: ${patchApprovalPolicy}`);
+  }
+  const rawApprover = manifest.patchApproverPubKeyHex
+    ? String(manifest.patchApproverPubKeyHex).trim().toLowerCase()
+    : null;
+  const cleanApprover = rawApprover && rawApprover.length === 66 && rawApprover.startsWith('ed')
+    ? rawApprover.slice(2)
+    : rawApprover;
+  if (patchApprovalPolicy === 'explicit_approval' && (!cleanApprover || !/^[0-9a-f]{64}$/.test(cleanApprover))) {
+    throw new Error('manifest.patchApproverPubKeyHex (64-hex Ed25519 pubkey) is required when patchApprovalPolicy="explicit_approval"');
+  }
+  if (cleanApprover && !/^[0-9a-f]{64}$/.test(cleanApprover)) {
+    throw new Error('manifest.patchApproverPubKeyHex must be a 64-hex Ed25519 public key');
+  }
+
+  const canaryWindowRounds = manifest.canaryWindowRounds !== undefined
+    ? Number(manifest.canaryWindowRounds)
+    : undefined;
+  if (canaryWindowRounds !== undefined && (!Number.isInteger(canaryWindowRounds) || canaryWindowRounds < 1 || canaryWindowRounds > 100)) {
+    throw new Error(`Invalid manifest.canaryWindowRounds: ${manifest.canaryWindowRounds}`);
+  }
+
   return {
     appId: manifest.appId,
     version: manifest.version,
@@ -124,6 +149,9 @@ function validateManifest(manifest) {
     maxGuardTtlRounds,
     minPatchWatchers,
     heirNoticeWindowMs,
+    ...(manifest.patchApprovalPolicy ? { patchApprovalPolicy } : {}),
+    ...(cleanApprover ? { patchApproverPubKeyHex: cleanApprover } : {}),
+    ...(canaryWindowRounds !== undefined ? { canaryWindowRounds } : {}),
     ...(manifest.customInvariants ? { customInvariants: manifest.customInvariants } : {}),
   };
 }
@@ -135,6 +163,7 @@ function defineEverWatchManifest(spec) {
 module.exports = {
   VALID_CUSTODY_MODES,
   VALID_CAP_DIRECTIONS,
+  VALID_PATCH_APPROVAL_POLICIES,
   DEFAULT_HEIR_NOTICE_MS,
   validateManifest,
   defineEverWatchManifest,

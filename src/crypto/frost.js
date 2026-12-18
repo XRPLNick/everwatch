@@ -10,6 +10,7 @@ const CERT_TYPES = Object.freeze({
   GUARD: 'GUARD_CERT',
   ISOLATE: 'ISOLATE_CERT',
   PATCH: 'PATCH_CERT',
+  ROLLBACK: 'ROLLBACK_CERT',
 });
 
 const VALID_CERT_TYPES = new Set(Object.values(CERT_TYPES));
@@ -427,6 +428,114 @@ function loadKeyPackage(keyDir, filename) {
   return deserializeKeyPackage(JSON.parse(fs.readFileSync(target, 'utf8')));
 }
 
+function normalizeEd25519Hex(hex) {
+  const clean = String(hex || '').trim().toLowerCase();
+  return clean.length === 66 && clean.startsWith('ed') ? clean.slice(2) : clean;
+}
+
+/**
+ * Signs an explicit out-of-band cryptographic deployment approval for a verified
+ * patch tuple (`appId`, `patchId`, `patchedCodeHash`, `bundleSha256`, `tupleDigest`).
+ */
+function signPatchApproval({
+  appId,
+  patchId,
+  patchedCodeHash,
+  bundleSha256 = null,
+  tupleDigest = null,
+  approverPrivKeyHex,
+  approverPubKeyHex = null,
+  approvedAtMs = 0,
+}) {
+  const rawPriv = normalizeEd25519Hex(approverPrivKeyHex);
+  if (!/^[0-9a-f]{64}$/.test(rawPriv)) {
+    throw new Error('signPatchApproval: approverPrivKeyHex must be a 32-byte hex Ed25519 private key');
+  }
+  const privBytes = new Uint8Array(Buffer.from(rawPriv, 'hex'));
+  const derivedPubHex = Buffer.from(ed25519.getPublicKey(privBytes)).toString('hex');
+  const normPub = approverPubKeyHex ? normalizeEd25519Hex(approverPubKeyHex) : derivedPubHex;
+  if (normPub !== derivedPubHex) {
+    throw new Error('signPatchApproval: approverPubKeyHex does not match approverPrivKeyHex');
+  }
+
+  const approvalBody = {
+    appId: String(appId),
+    patchId: String(patchId),
+    patchedCodeHash: String(patchedCodeHash || '').toLowerCase(),
+    bundleSha256: bundleSha256 ? String(bundleSha256).toLowerCase() : null,
+    tupleDigest: tupleDigest ? String(tupleDigest).toLowerCase() : null,
+    approverPubKeyHex: normPub,
+    approvedAtMs: Number(approvedAtMs || 0),
+  };
+  const msgBytes = new Uint8Array(domainHashBytes('PATCH_APPROVAL', approvalBody));
+  const sigBytes = ed25519.sign(msgBytes, privBytes);
+  return {
+    ...approvalBody,
+    digestHex: Buffer.from(msgBytes).toString('hex'),
+    signatureHex: Buffer.from(sigBytes).toString('hex'),
+  };
+}
+
+/**
+ * Deterministically verifies an explicit Ed25519 patch deployment approval against
+ * the manifest's `patchApproverPubKeyHex` and the verified patch tuple.
+ */
+function verifyPatchApproval(approval, expectedApproverPubKeyHex, expectedFields = {}) {
+  try {
+    if (!approval || typeof approval !== 'object') {
+      return { ok: false, error: 'missing_explicit_approval' };
+    }
+    const expPub = normalizeEd25519Hex(expectedApproverPubKeyHex);
+    const gotPub = normalizeEd25519Hex(approval.approverPubKeyHex);
+    if (!/^[0-9a-f]{64}$/.test(expPub)) return { ok: false, error: 'invalid_expected_approver_pubkey' };
+    if (gotPub !== expPub) return { ok: false, error: 'approver_pubkey_mismatch' };
+
+    const sigHex = String(approval.signatureHex || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{128}$/.test(sigHex)) return { ok: false, error: 'invalid_approval_signature_hex' };
+
+    if (expectedFields.appId && approval.appId !== expectedFields.appId) {
+      return { ok: false, error: 'approval_app_id_mismatch' };
+    }
+    if (expectedFields.patchId && approval.patchId !== expectedFields.patchId) {
+      return { ok: false, error: 'approval_patch_id_mismatch' };
+    }
+    if (expectedFields.patchedCodeHash && String(approval.patchedCodeHash || '').toLowerCase() !== String(expectedFields.patchedCodeHash).toLowerCase()) {
+      return { ok: false, error: 'approval_code_hash_mismatch' };
+    }
+    if (expectedFields.bundleSha256 && String(approval.bundleSha256 || '').toLowerCase() !== String(expectedFields.bundleSha256).toLowerCase()) {
+      return { ok: false, error: 'approval_bundle_sha256_mismatch' };
+    }
+    if (expectedFields.tupleDigest && String(approval.tupleDigest || '').toLowerCase() !== String(expectedFields.tupleDigest).toLowerCase()) {
+      return { ok: false, error: 'approval_tuple_digest_mismatch' };
+    }
+
+    const approvalBody = {
+      appId: String(approval.appId),
+      patchId: String(approval.patchId),
+      patchedCodeHash: String(approval.patchedCodeHash || '').toLowerCase(),
+      bundleSha256: approval.bundleSha256 ? String(approval.bundleSha256).toLowerCase() : null,
+      tupleDigest: approval.tupleDigest ? String(approval.tupleDigest).toLowerCase() : null,
+      approverPubKeyHex: gotPub,
+      approvedAtMs: Number(approval.approvedAtMs || 0),
+    };
+    const msgBytes = new Uint8Array(domainHashBytes('PATCH_APPROVAL', approvalBody));
+    const digestHex = Buffer.from(msgBytes).toString('hex');
+    if (approval.digestHex && String(approval.digestHex).toLowerCase() !== digestHex) {
+      return { ok: false, error: 'approval_digest_mismatch' };
+    }
+
+    const valid = ed25519.verify(
+      new Uint8Array(Buffer.from(sigHex, 'hex')),
+      msgBytes,
+      new Uint8Array(Buffer.from(expPub, 'hex'))
+    );
+    if (!valid) return { ok: false, error: 'invalid_approval_signature' };
+    return { ok: true, digestHex, approverPubKeyHex: expPub };
+  } catch (err) {
+    return { ok: false, error: `approval_verify_exception:${err.message}` };
+  }
+}
+
 module.exports = {
   CERT_TYPES,
   deriveMemberIds,
@@ -437,6 +546,8 @@ module.exports = {
   selectRotatedQuorum,
   signWatcherCertificate,
   verifyWatcherCertificate,
+  signPatchApproval,
+  verifyPatchApproval,
   serializeKeyPackage,
   deserializeKeyPackage,
   saveKeyPackageAtomic,
