@@ -482,6 +482,8 @@ async function startHotPocketContract() {
     ? new EverWatchLiveHpwsBridge({ keyDir, cacheDir, config, logger })
     : null;
 
+  const sealedSrcPath = path.basename(__filename) === 'index.js' ? __filename : __dirname;
+
   const handler = async (ctx) => {
     const watchdog = setTimeout(() => {
       console.error('everwatch: round watchdog exceeded; terminating');
@@ -493,7 +495,7 @@ async function startHotPocketContract() {
         stateDir,
         keyDir,
         cacheDir,
-        srcDir: __dirname,
+        srcDir: sealedSrcPath,
         config,
         bridge,
         logger,

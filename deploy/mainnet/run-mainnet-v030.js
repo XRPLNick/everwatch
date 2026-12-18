@@ -106,6 +106,7 @@ function parseArgs(argv) {
     moments: 2,
     maxBudgetEvr: 0.5,
     forceNewWallets: false,
+    resumeTargets: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -113,6 +114,7 @@ function parseArgs(argv) {
     else if (a === '--moments' && argv[i + 1]) opts.moments = Math.max(1, Number(argv[++i]));
     else if (a === '--max-budget-evr' && argv[i + 1]) opts.maxBudgetEvr = Number(argv[++i]);
     else if (a === '--force-new-wallets') opts.forceNewWallets = true;
+    else if (a === '--resume-targets') opts.resumeTargets = true;
   }
   return opts;
 }
@@ -712,8 +714,17 @@ async function stageDeploy(opts) {
     throw new Error(`Account ${wallets.tenant.address} is not yet funded (needs >= 3.5 XAH and >= ${Math.max(0.01, pre.costEstimate.estTotalEvr).toFixed(4)} EVR).`);
   }
 
-  const preDeployLedgerIndex = await queryCurrentValidatedLedgerSeq();
-  const preDeployAccount = await queryXahauAccountState(wallets.tenant.address);
+  const existingCluster = opts.resumeTargets && fs.existsSync(CLUSTER_FILE)
+    ? JSON.parse(fs.readFileSync(CLUSTER_FILE, 'utf8'))
+    : null;
+  const resumingTargets = Boolean(existingCluster && Array.isArray(existingCluster.targetNodes) && existingCluster.targetNodes.length === 3);
+
+  const preDeployLedgerIndex = resumingTargets && existingCluster.preDeployLedgerIndex
+    ? existingCluster.preDeployLedgerIndex
+    : await queryCurrentValidatedLedgerSeq();
+  const preDeployAccount = resumingTargets && existingCluster.preDeployAccount
+    ? existingCluster.preDeployAccount
+    : await queryXahauAccountState(wallets.tenant.address);
 
   const evernode = loadEvernodeClient();
   await evernode.Defaults.useNetwork('mainnet');
@@ -725,11 +736,16 @@ async function stageDeploy(opts) {
   await tenant.connect();
 
   const watcherContractId = crypto.randomUUID();
-  const targetContractId = crypto.randomUUID();
-  const stateRef = { cumulativeEvrSpent: 0, terminatedProbeLeases: [] };
+  const targetContractId = resumingTargets && existingCluster.targetContractId
+    ? existingCluster.targetContractId
+    : crypto.randomUUID();
+  const stateRef = {
+    cumulativeEvrSpent: resumingTargets ? Number(existingCluster.cumulativeEvrSpent || 0) : 0,
+    terminatedProbeLeases: resumingTargets ? [...(existingCluster.terminatedProbeLeases || [])] : [],
+  };
   const usedSets = { ip: new Set(), s16: new Set(), dom: new Set(), asn: new Set(), funder: new Set() };
   let watcherNodes = [];
-  let targetNodes = [];
+  let targetNodes = resumingTargets ? [...existingCluster.targetNodes] : [];
 
   const saveCheckpoint = (extra = {}) => {
     writeJsonAtomic(
@@ -753,6 +769,41 @@ async function stageDeploy(opts) {
 
   try {
     await tenant.prepareAccount();
+
+    if (resumingTargets) {
+      // Terminate prior Watcher leases first so their 1.0 XAH reserve & proven inbound host slots are immediately freed
+      const oldWatchers = Array.isArray(existingCluster.watcherNodes) ? existingCluster.watcherNodes : [];
+      if (oldWatchers.length > 0) {
+        console.log(`[mainnet:deploy] --resume-targets: terminating ${oldWatchers.length} old Watcher leases while preserving 3 live Target leases...`);
+        for (const ow of oldWatchers) {
+          if (!ow.uriTokenId) continue;
+          console.log(`  Terminating old watcher lease ${ow.uriTokenId} on ${ow.domain}...`);
+          await tenant.terminateLease(ow.uriTokenId).catch((err) => {
+            console.warn(`  [WARN] terminateLease(${ow.uriTokenId}): ${err?.message || err}`);
+          });
+          stateRef.terminatedProbeLeases.push({
+            hostAddress: ow.hostAddress,
+            domain: ow.domain,
+            uriTokenId: ow.uriTokenId,
+            reason: 'replaced_for_code_seal_fix',
+          });
+        }
+        saveCheckpoint();
+        console.log('  Waiting 8s for Xahau ledger validation & slot release...');
+        await sleep(8000);
+      }
+
+      // Seed usedSets with preserved 3 Target hosts so the 5 fresh Watchers stay strictly disjoint!
+      for (const t of targetNodes) {
+        usedSets.ip.add(t.ip);
+        usedSets.s16.add(t.slash16);
+        usedSets.dom.add(t.rootDomain);
+        usedSets.asn.add(t.asn);
+        if (t.funderAccount) usedSets.funder.add(t.funderAccount);
+      }
+      console.log(`  Preserved 3 untouched live Target leases: ${targetNodes.map((t) => `${t.domain} (${t.asn})`).join(', ')}`);
+    }
+
     const queue = [...pre.cohort.watcherCandidates, ...pre.cohort.targetCandidates, ...pre.cohort.backups];
     watcherNodes = await acquireClusterLeases({
       tenant, label: 'watcher', count: 5,
@@ -760,16 +811,20 @@ async function stageDeploy(opts) {
       ownerPubKeyHex: wallets.watcherClusterOwner.publicKeyHex,
       candidateQueue: queue, usedSets, maxBudgetEvr: opts.maxBudgetEvr, stateRef, saveCheckpoint,
     });
-    targetNodes = await acquireClusterLeases({
-      tenant, label: 'target', count: 3,
-      contractId: targetContractId,
-      ownerPubKeyHex: wallets.targetClusterOwner.publicKeyHex,
-      candidateQueue: queue, usedSets, maxBudgetEvr: opts.maxBudgetEvr, stateRef, saveCheckpoint,
-    });
 
+    if (!resumingTargets) {
+      targetNodes = await acquireClusterLeases({
+        tenant, label: 'target', count: 3,
+        contractId: targetContractId,
+        ownerPubKeyHex: wallets.targetClusterOwner.publicKeyHex,
+        candidateQueue: queue, usedSets, maxBudgetEvr: opts.maxBudgetEvr, stateRef, saveCheckpoint,
+      });
+    }
+
+    const leasesToExtend = resumingTargets ? watcherNodes : [...watcherNodes, ...targetNodes];
     if (opts.moments > 1) {
-      console.log(`\n[mainnet:deploy] Extending all 8 verified leases by +${opts.moments - 1} moment(s)...`);
-      for (const n of [...watcherNodes, ...targetNodes]) {
+      console.log(`\n[mainnet:deploy] Extending ${leasesToExtend.length} newly acquired leases by +${opts.moments - 1} moment(s)...`);
+      for (const n of leasesToExtend) {
         const extraEvr = Number(((opts.moments - 1) * n.leaseAmountEvr).toFixed(8));
         if (extraEvr <= 0 || stateRef.cumulativeEvrSpent + extraEvr > opts.maxBudgetEvr) continue;
         for (let attempt = 1; attempt <= 2; attempt++) {
@@ -1478,6 +1533,10 @@ async function stageTeardown() {
   const postTearXah = Number(postTeardownAccount.balance || 0);
   const preEvr = Number(cluster.preDeployAccount?.evrBalance || 0);
   const postTearEvr = Number(postTeardownAccount.evrBalance || 0);
+  const preOwnerCount = Number(cluster.preDeployAccount?.ownerCount || 0);
+  const postDepOwnerCount = Number(cluster.postDeployAccount?.ownerCount || 0);
+  const postTearOwnerCount = Number(postTeardownAccount.ownerCount || 0);
+  const reservePerObjectXah = 0.2;
 
   const onLedgerAccounting = {
     tenantAddress: wallets.tenant.address,
@@ -1489,8 +1548,13 @@ async function stageTeardown() {
     actualCosts: {
       netEvrSpent: Number((preEvr - postTearEvr).toFixed(8)),
       netXahSpent: Number((preXah - postTearXah).toFixed(6)),
-      xahLockedDuringRun: postDepXah > 0 ? Number((preXah - postDepXah).toFixed(6)) : null,
-      xahLeaseReservesReclaimed: postDepXah > 0 ? Number((postTearXah - postDepXah).toFixed(6)) : null,
+      xahOwnerReserveLockedDuringRun: postDepOwnerCount > preOwnerCount
+        ? Number(((postDepOwnerCount - preOwnerCount) * reservePerObjectXah).toFixed(2))
+        : null,
+      xahOwnerReserveReclaimedOnTeardown: postDepOwnerCount > postTearOwnerCount
+        ? Number(((postDepOwnerCount - postTearOwnerCount) * reservePerObjectXah).toFixed(2))
+        : null,
+      ownerCountProgression: `${preOwnerCount} -> ${postDepOwnerCount} (active leases) -> ${postTearOwnerCount} (torn down)`,
       terminatedProbeLeasesCount: (cluster.terminatedProbeLeases || []).length,
     },
     transactionCount: onLedgerTxs.length,

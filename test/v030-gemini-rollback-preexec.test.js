@@ -606,3 +606,44 @@ test('v0.3.0 Automatic Canary Rollback recovers from latent Wasm fuel trap with 
     fs.rmSync(env.root, { recursive: true, force: true });
   }
 });
+
+test('v0.3.0 Bundled Sashimono index.js matches expectedCodeHash alongside sibling state files', async () => {
+  const { buildContract } = require('../scripts/build-contract');
+  const { runHotPocketRound } = require('../src/hp-runtime');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-v030-seal-'));
+  try {
+    const built = await buildContract({ outDir: tmpDir });
+    fs.writeFileSync(path.join(tmpDir, 'everwatch.config.json'), JSON.stringify({ expectedCodeHash: built.codeHash }), 'utf8');
+    fs.writeFileSync(path.join(tmpDir, 'state.json'), JSON.stringify({ version: 1, clusterId: 'seal-check', lastRound: 3 }), 'utf8');
+
+    const sent = [];
+    const ctx = {
+      readonly: true,
+      lclSeqNo: 3,
+      publicKey: `ed${'2'.repeat(64)}`,
+      users: {
+        list: () => [{
+          publicKey: `ed${'3'.repeat(64)}`,
+          inputs: [Buffer.from(JSON.stringify({ type: 'status' }), 'utf8')],
+          async send(buf) { sent.push(JSON.parse(Buffer.from(buf).toString('utf8'))); },
+        }],
+        read: async (x) => x,
+      },
+      unl: { list: () => [{ publicKey: `ed${'2'.repeat(64)}` }] },
+    };
+
+    const res = await runHotPocketRound(ctx, {
+      stateDir: tmpDir,
+      keyDir: path.join(tmpDir, 'keys'),
+      cacheDir: path.join(tmpDir, 'cache'),
+      srcDir: path.join(tmpDir, 'index.js'),
+      config: { expectedCodeHash: built.codeHash },
+    });
+    assert.strictEqual(res.readonly, true);
+    assert.strictEqual(sent.length, 1);
+    assert.strictEqual(sent[0].ok, true);
+    assert.strictEqual(sent[0].codeHash, built.codeHash);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
