@@ -360,7 +360,8 @@ async function discoverMainnetEightHostCohort({
     .filter((h) => h.domain && h.ip && h.asn && h.slash16 && h.rootDomain)
     .sort(
       (a, b) =>
-        b.openPorts - a.openPorts ||
+        (Number(a.leaseEvr || 0) <= 0.005 ? 0 : 1) - (Number(b.leaseEvr || 0) <= 0.005 ? 0 : 1) ||
+        (b.openPorts > 0 ? 1 : 0) - (a.openPorts > 0 ? 1 : 0) ||
         (b.hostReputation || 0) - (a.hostReputation || 0) ||
         (a.leaseEvr || 0) - (b.leaseEvr || 0)
     );

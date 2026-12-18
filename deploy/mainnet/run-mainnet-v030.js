@@ -661,7 +661,7 @@ async function queryCurrentValidatedLedgerSeq() {
 async function collectTenantOnLedgerTransactions(tenantAddress, minLedgerIndex = -1) {
   const out = [];
   let marker;
-  for (let page = 0; page < 5; page++) {
+  for (let page = 0; page < 10; page++) {
     const params = {
       account: tenantAddress,
       ledger_index_min: minLedgerIndex > 0 ? minLedgerIndex : -1,
@@ -714,9 +714,10 @@ async function stageDeploy(opts) {
     throw new Error(`Account ${wallets.tenant.address} is not yet funded (needs >= 3.5 XAH and >= ${Math.max(0.01, pre.costEstimate.estTotalEvr).toFixed(4)} EVR).`);
   }
 
-  const existingCluster = opts.resumeTargets && fs.existsSync(CLUSTER_FILE)
+  const priorCluster = fs.existsSync(CLUSTER_FILE)
     ? JSON.parse(fs.readFileSync(CLUSTER_FILE, 'utf8'))
     : null;
+  const existingCluster = opts.resumeTargets ? priorCluster : null;
   const resumingTargets = Boolean(existingCluster && Array.isArray(existingCluster.targetNodes) && existingCluster.targetNodes.length === 3);
 
   const preDeployLedgerIndex = resumingTargets && existingCluster.preDeployLedgerIndex
@@ -725,6 +726,15 @@ async function stageDeploy(opts) {
   const preDeployAccount = resumingTargets && existingCluster.preDeployAccount
     ? existingCluster.preDeployAccount
     : await queryXahauAccountState(wallets.tenant.address);
+
+  const sessionInitialLedgerIndex =
+    priorCluster?.sessionInitialLedgerIndex ||
+    priorCluster?.preDeployLedgerIndex ||
+    preDeployLedgerIndex;
+  const sessionInitialAccount =
+    priorCluster?.sessionInitialAccount ||
+    priorCluster?.preDeployAccount ||
+    preDeployAccount;
 
   const evernode = loadEvernodeClient();
   await evernode.Defaults.useNetwork('mainnet');
@@ -753,6 +763,8 @@ async function stageDeploy(opts) {
       {
         updatedAt: new Date().toISOString(),
         network: 'mainnet',
+        sessionInitialLedgerIndex,
+        sessionInitialAccount,
         preDeployLedgerIndex,
         preDeployAccount,
         watcherContractId,
@@ -1047,6 +1059,9 @@ async function stageProve() {
       }
     });
 
+  const queryTargetLcl = async () =>
+    Number((await hpwsReadQuery(targetNodes[0].wsUrl, { type: 'status' }, { timeoutMs: 6000 })).lclSeqNo || 0);
+
   try {
     // Baseline swap #1 on v1
     const baseSwap = await sendAlice({ action: 'swap', trader: 'alice', pair: 'EVR/XAH', amountIn: '10000', minAmountOut: '1', seq: 1 });
@@ -1113,6 +1128,7 @@ async function stageProve() {
         bundleFileName: 'kernel.wasm',
         bundleBase64: poisonedBuf.toString('base64'),
         bundleSha256: crypto.createHash('sha256').update(poisonedBuf).digest('hex'),
+        activateAtLcl: (await queryTargetLcl()) + 1,
       },
       { timeoutMs: 30000, waitForOutput: true }
     );
@@ -1142,6 +1158,7 @@ async function stageProve() {
         bundleFileName: 'kernel.wasm',
         bundleBase64: faulty.wasmBase64,
         bundleSha256: faulty.sha256,
+        activateAtLcl: (await queryTargetLcl()) + 1,
       },
       { timeoutMs: 30000, waitForOutput: true }
     );
@@ -1160,7 +1177,11 @@ async function stageProve() {
       tupleDigest: canaryVer.verifiedTuple.tupleDigest,
       approverPrivKeyHex: approverPrivHex,
     });
-    await hpwsSubmitInput(watcherNodes[0].wsUrl, { action: 'approve_verified_patch', patchId: canaryPatchId, approval: canaryAppr }, { timeoutMs: 35000, waitForOutput: true });
+    await hpwsSubmitInput(
+      watcherNodes[0].wsUrl,
+      { action: 'approve_verified_patch', patchId: canaryPatchId, approval: canaryAppr, targetLclSeqNo: await queryTargetLcl() },
+      { timeoutMs: 35000, waitForOutput: true }
+    );
     await pollUntil(
       async () => {
         const sts = await Promise.all(targetNodes.map((n) => hpwsReadQuery(n.wsUrl, { type: 'status' }, { timeoutMs: 6000 }).catch(() => null)));
@@ -1209,6 +1230,7 @@ async function stageProve() {
         bundleFileName: 'kernel.wasm',
         bundleBase64: gemSynth.bundleBase64,
         bundleSha256: gemSynth.bundleSha256,
+        activateAtLcl: (await queryTargetLcl()) + 1,
       },
       { timeoutMs: 30000, waitForOutput: true }
     );
@@ -1244,7 +1266,11 @@ async function stageProve() {
       tupleDigest: gemVer.verifiedTuple.tupleDigest,
       approverPrivKeyHex: approverPrivHex,
     });
-    await hpwsSubmitInput(watcherNodes[0].wsUrl, { action: 'approve_verified_patch', patchId: gemSynth.patchId, approval: v2Appr }, { timeoutMs: 35000, waitForOutput: true });
+    await hpwsSubmitInput(
+      watcherNodes[0].wsUrl,
+      { action: 'approve_verified_patch', patchId: gemSynth.patchId, approval: v2Appr, targetLclSeqNo: await queryTargetLcl() },
+      { timeoutMs: 35000, waitForOutput: true }
+    );
     const v2Targets = await pollUntil(
       async () => {
         const sts = await Promise.all(targetNodes.map((n) => hpwsReadQuery(n.wsUrl, { type: 'status' }, { timeoutMs: 6000 }).catch(() => null)));
@@ -1291,11 +1317,11 @@ async function stageProve() {
       { timeoutMs: 30000, intervalMs: 1200, label: 'offline fault mode active on Watcher 5' }
     );
 
-    const degKernel = compileSwapKernelWasm({ patched: true, patchSpec: { minAmountIn: '1', maxAmountIn: '999999999999999', minAllowedMinOut: '0', requirePositiveReserves: true, requireStrictReserveCeiling: true } });
+    const degKernel = compileSwapKernelWasm({ patched: true, patchSpec: { minAmountIn: '1', maxAmountIn: '888888888888888', minAllowedMinOut: '0', requirePositiveReserves: true, requireStrictReserveCeiling: true } });
     const degPatchId = 'patch-mainnet-degraded-4of5';
     await hpwsSubmitInput(
       watcherNodes[0].wsUrl,
-      { action: 'submit_crs_patch_candidate', appId: targetManifest.appId, incidentId: firstIncident.incidentId, patchId: degPatchId, engine: 'degraded_4of5_wan_drill', bundleFileName: 'kernel.wasm', bundleBase64: degKernel.wasmBase64, bundleSha256: degKernel.sha256 },
+      { action: 'submit_crs_patch_candidate', appId: targetManifest.appId, incidentId: firstIncident.incidentId, patchId: degPatchId, engine: 'degraded_4of5_wan_drill', bundleFileName: 'kernel.wasm', bundleBase64: degKernel.wasmBase64, bundleSha256: degKernel.sha256, activateAtLcl: (await queryTargetLcl()) + 1 },
       { timeoutMs: 35000, waitForOutput: true }
     );
     const degVer = await pollUntil(
@@ -1306,7 +1332,11 @@ async function stageProve() {
       { timeoutMs: 120000, intervalMs: 2500, label: '4-of-5 WAN degraded verification' }
     );
     const degAppr = signPatchApproval({ appId: targetManifest.appId, patchId: degPatchId, patchedCodeHash: degVer.verifiedTuple.patchedCodeHash, bundleSha256: degKernel.sha256, tupleDigest: degVer.verifiedTuple.tupleDigest, approverPrivKeyHex: approverPrivHex });
-    await hpwsSubmitInput(watcherNodes[0].wsUrl, { action: 'approve_verified_patch', patchId: degPatchId, approval: degAppr }, { timeoutMs: 40000, waitForOutput: true });
+    await hpwsSubmitInput(
+      watcherNodes[0].wsUrl,
+      { action: 'approve_verified_patch', patchId: degPatchId, approval: degAppr, targetLclSeqNo: await queryTargetLcl() },
+      { timeoutMs: 40000, waitForOutput: true }
+    );
     const degCert = await pollUntil(
       async () => {
         const cs = (await hpwsReadQuery(watcherNodes[0].wsUrl, { type: 'certificates' }, { timeoutMs: 6000 })).certificates;
@@ -1317,6 +1347,14 @@ async function stageProve() {
     benchmarks.degraded4of5WanVerifyAndSignMs = Date.now() - tDeg;
     assert.strictEqual(degCert.signerIds.length, 4);
     assert.ok(!degCert.signerPubKeys.includes(offlinePk), 'Offline watcher MUST NOT be in 4-of-5 degraded signer set');
+
+    await pollUntil(
+      async () => {
+        const sts = await Promise.all(targetNodes.map((n) => hpwsReadQuery(n.wsUrl, { type: 'status' }, { timeoutMs: 6000 }).catch(() => null)));
+        return sts.every((s) => s && s.kernelVersion === 2 && s.kernelSha256 === degKernel.sha256) ? sts : null;
+      },
+      { timeoutMs: 120000, intervalMs: 2500, label: '3/3 Mainnet Targets activated degraded 4-of-5 kernel' }
+    );
 
     const tRec = Date.now();
     await hpwsSubmitInput(watcherNodes[0].wsUrl, { action: 'set_watcher_fault_mode', watcherPubKey: offlinePk, faultMode: null }, { timeoutMs: 30000, waitForOutput: true });
@@ -1518,15 +1556,27 @@ async function stageTeardown() {
     await xrplApi.disconnect().catch(() => {});
   }
 
-  // Wait for Xahau Mainnet validated ledgers to finalize URIToken burns & reserve releases
-  console.log('[mainnet:teardown] Waiting 8s for Xahau Mainnet ledger validation & reserve reclamation...');
-  await sleep(8000);
-
-  const postTeardownAccount = await queryXahauAccountState(wallets.tenant.address);
-  const onLedgerTxs = await collectTenantOnLedgerTransactions(
+  // Wait for Xahau Mainnet validated ledgers & host daemons to burn URITokens and release reserves
+  const targetOwnerCount = Math.max(1, Number(cluster.preDeployAccount?.ownerCount || 1));
+  console.log(`[mainnet:teardown] Waiting up to 35s for Xahau Mainnet URIToken burns (target OwnerCount <= ${targetOwnerCount})...`);
+  let postTeardownAccount = await queryXahauAccountState(wallets.tenant.address);
+  const burnDeadline = Date.now() + 35000;
+  while (Date.now() < burnDeadline && Number(postTeardownAccount.ownerCount || 0) > targetOwnerCount) {
+    await sleep(3500);
+    postTeardownAccount = await queryXahauAccountState(wallets.tenant.address);
+  }
+  const sessionInitialLedgerIndex = Number(cluster.sessionInitialLedgerIndex || cluster.preDeployLedgerIndex || -1);
+  const sessionInitialAccount = cluster.sessionInitialAccount || cluster.preDeployAccount || null;
+  const cleanPreDeployLedger = Number(cluster.preDeployLedgerIndex || 0);
+  const rawTxs = await collectTenantOnLedgerTransactions(
     wallets.tenant.address,
-    Number(cluster.preDeployLedgerIndex || -1)
+    sessionInitialLedgerIndex
   );
+  const onLedgerTxs = rawTxs.map((tx) => ({
+    ...tx,
+    inCleanRun: cleanPreDeployLedger > 0 ? tx.ledgerIndex >= cleanPreDeployLedger : true,
+  }));
+  const cleanRunTxs = onLedgerTxs.filter((tx) => tx.inCleanRun);
 
   const preXah = Number(cluster.preDeployAccount?.balance || 0);
   const postDepXah = Number(cluster.postDeployAccount?.balance || 0);
@@ -1536,7 +1586,22 @@ async function stageTeardown() {
   const preOwnerCount = Number(cluster.preDeployAccount?.ownerCount || 0);
   const postDepOwnerCount = Number(cluster.postDeployAccount?.ownerCount || 0);
   const postTearOwnerCount = Number(postTeardownAccount.ownerCount || 0);
+  const sessInitXah = Number(sessionInitialAccount?.balance ?? preXah);
+  const sessInitEvr = Number(sessionInitialAccount?.evrBalance ?? preEvr);
   const reservePerObjectXah = 0.2;
+
+  const cleanRunActualCosts = {
+    netEvrSpent: Number((preEvr - postTearEvr).toFixed(8)),
+    netXahSpent: Number((preXah - postTearXah).toFixed(6)),
+    xahOwnerReserveLockedDuringRun: postDepOwnerCount > preOwnerCount
+      ? Number(((postDepOwnerCount - preOwnerCount) * reservePerObjectXah).toFixed(2))
+      : null,
+    xahOwnerReserveReclaimedOnTeardown: postDepOwnerCount > postTearOwnerCount
+      ? Number(((postDepOwnerCount - postTearOwnerCount) * reservePerObjectXah).toFixed(2))
+      : null,
+    ownerCountProgression: `${preOwnerCount} -> ${postDepOwnerCount} (active leases) -> ${postTearOwnerCount} (torn down)`,
+    terminatedProbeLeasesCount: (cluster.terminatedProbeLeases || []).length,
+  };
 
   const onLedgerAccounting = {
     tenantAddress: wallets.tenant.address,
@@ -1545,18 +1610,24 @@ async function stageTeardown() {
     preDeployBalance: cluster.preDeployAccount || null,
     postDeployBalance: cluster.postDeployAccount || null,
     postTeardownBalance: postTeardownAccount,
-    actualCosts: {
-      netEvrSpent: Number((preEvr - postTearEvr).toFixed(8)),
-      netXahSpent: Number((preXah - postTearXah).toFixed(6)),
-      xahOwnerReserveLockedDuringRun: postDepOwnerCount > preOwnerCount
-        ? Number(((postDepOwnerCount - preOwnerCount) * reservePerObjectXah).toFixed(2))
-        : null,
-      xahOwnerReserveReclaimedOnTeardown: postDepOwnerCount > postTearOwnerCount
-        ? Number(((postDepOwnerCount - postTearOwnerCount) * reservePerObjectXah).toFixed(2))
-        : null,
-      ownerCountProgression: `${preOwnerCount} -> ${postDepOwnerCount} (active leases) -> ${postTearOwnerCount} (torn down)`,
-      terminatedProbeLeasesCount: (cluster.terminatedProbeLeases || []).length,
+    clean8HostRun: {
+      preDeployLedgerIndex: cluster.preDeployLedgerIndex || null,
+      preDeployBalance: cluster.preDeployAccount || null,
+      postDeployBalance: cluster.postDeployAccount || null,
+      postTeardownBalance: postTeardownAccount,
+      ...cleanRunActualCosts,
+      cleanRunTransactionCount: cleanRunTxs.length,
     },
+    cumulativeWalletSession: {
+      initialFundingLedgerIndex: sessionInitialLedgerIndex > 0 ? sessionInitialLedgerIndex : null,
+      initialFundedBalance: sessionInitialAccount,
+      finalPostTeardownBalance: postTeardownAccount,
+      totalSessionEvrSpent: Number((sessInitEvr - postTearEvr).toFixed(8)),
+      totalSessionXahSpent: Number((sessInitXah - postTearXah).toFixed(6)),
+      totalSessionTransactionCount: onLedgerTxs.length,
+      disclosure: 'Includes all validated Xahau Mainnet transactions since initial wallet funding, transparently accounting for NAT-blocked probe terminations and earlier engineering retry leases alongside the final clean 8-host demonstration.',
+    },
+    actualCosts: cleanRunActualCosts,
     transactionCount: onLedgerTxs.length,
     transactions: onLedgerTxs,
   };
@@ -1576,9 +1647,10 @@ async function stageTeardown() {
   }
 
   console.log('\n=== EverWatch v0.3.0 Mainnet On-Ledger Accounting ===');
-  console.log(`  XAH: ${preXah.toFixed(6)} -> ${postDepXah.toFixed(6)} (deployed) -> ${postTearXah.toFixed(6)} (torn down) | Net XAH spent: ${(preXah - postTearXah).toFixed(6)} XAH`);
-  console.log(`  EVR: ${preEvr.toFixed(6)} -> ${postTearEvr.toFixed(6)} | Net EVR spent: ${(preEvr - postTearEvr).toFixed(8)} EVR`);
-  console.log(`  Validated Xahau Mainnet Transactions Recorded: ${onLedgerTxs.length}`);
+  console.log(`  Clean 8-Host Run XAH: ${preXah.toFixed(6)} -> ${postDepXah.toFixed(6)} (deployed) -> ${postTearXah.toFixed(6)} (torn down) | Net XAH spent: ${(preXah - postTearXah).toFixed(6)} XAH`);
+  console.log(`  Clean 8-Host Run EVR: ${preEvr.toFixed(6)} -> ${postTearEvr.toFixed(6)} | Net EVR spent: ${(preEvr - postTearEvr).toFixed(8)} EVR`);
+  console.log(`  Cumulative Wallet Session (since ledger ${sessionInitialLedgerIndex}): Net XAH ${(sessInitXah - postTearXah).toFixed(6)} | Net EVR ${(sessInitEvr - postTearEvr).toFixed(8)} | Total txs: ${onLedgerTxs.length} (${cleanRunTxs.length} in clean run)`);
+  console.log(`  Final OwnerCount: ${postTearOwnerCount}`);
   console.log('=====================================================\n');
 }
 

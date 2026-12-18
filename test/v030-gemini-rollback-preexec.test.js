@@ -647,3 +647,114 @@ test('v0.3.0 Bundled Sashimono index.js matches expectedCodeHash alongside sibli
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v0.3.0 Cross-cluster LCL offset: Watcher at low LCL mints PATCH_CERT accepted by Target at high LCL', async () => {
+  const members = ['w1', 'w2', 'w3', 'w4', 'w5'];
+  const dkg = runWatcherFrostDkg({ memberPubKeys: members, min: 4 });
+  const approver = makeApproverKeys();
+  const kernelV2 = compileSwapKernelWasm({ patched: true });
+
+  const manifest = {
+    appId: 'dex-lcl-offset-test',
+    version: '0.3.0',
+    custodyMode: 'non_custodial',
+    unlFused: false,
+    watcherQuorumPubKeyHex: dkg.groupPubKeyHex,
+    minPatchWatchers: 4,
+    patchApprovalPolicy: 'explicit_approval',
+    patchApproverPubKeyHex: approver.pubHex,
+    routes: ['EVR/XAH'],
+    protectedPaths: ['src/vault.js'],
+  };
+
+  let wState = createInitialWatcherState({ quorumMin: 4, quorumMax: 5, watcherGroupPubKeyHex: dkg.groupPubKeyHex });
+  let r = processWatcherRound(wState, {
+    lclSeqNo: 10,
+    validUnlPubKeys: members,
+    userInputs: [
+      { action: 'register_target', manifest, targetHosts: [] },
+      {
+        action: 'submit_crs_patch_candidate',
+        appId: manifest.appId,
+        patchId: 'patch-lcl-offset-001',
+        engine: 'llm_crs_gemini_wasm_kernel',
+        bundleFileName: 'kernel.wasm',
+        bundleBase64: kernelV2.wasmBase64,
+        bundleSha256: kernelV2.sha256,
+        activateAtLcl: 500001,
+      },
+    ],
+  });
+  wState = r.state;
+
+  const codeHash = 'd'.repeat(64);
+  const povHash = 'e'.repeat(64);
+  const shadowHash = 'f'.repeat(64);
+  r = processWatcherRound(wState, {
+    lclSeqNo: 11,
+    validUnlPubKeys: members,
+    nplObservations: members.map((senderPubKey) => ({
+      senderPubKey,
+      body: {
+        type: 'vote_patch_verification',
+        patchId: 'patch-lcl-offset-001',
+        ok: true,
+        gatesPassed: 4,
+        patchedCodeHash: codeHash,
+        postPoVStateHash: povHash,
+        postShadowStateHash: shadowHash,
+      },
+    })),
+  });
+  wState = r.state;
+  const prop = wState.patchProposals['patch-lcl-offset-001'];
+  assert.strictEqual(prop.status, 'verified_awaiting_approval');
+
+  const approval = signPatchApproval({
+    appId: manifest.appId,
+    patchId: 'patch-lcl-offset-001',
+    patchedCodeHash: prop.verifiedTuple.patchedCodeHash,
+    bundleSha256: kernelV2.sha256,
+    tupleDigest: prop.verifiedTuple.tupleDigest,
+    approverPrivKeyHex: approver.privHex,
+  });
+
+  r = processWatcherRound(wState, {
+    lclSeqNo: 12,
+    validUnlPubKeys: members,
+    userInputs: [
+      {
+        action: 'approve_verified_patch',
+        patchId: 'patch-lcl-offset-001',
+        approval,
+        targetLclSeqNo: 500004,
+      },
+    ],
+  });
+  assert.strictEqual(r.certIntents.length, 1);
+  const patchPayload = r.certIntents[0].payload;
+  assert.strictEqual(patchPayload.expiresAtLcl, 500304);
+  assert.strictEqual(patchPayload.activateAtLcl, 500005);
+
+  const cert = signWatcherCertificate({
+    certType: CERT_TYPES.PATCH,
+    payload: patchPayload,
+    keyPackages: dkg.packages,
+    lclSeqNo: 12,
+  }).certificate;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ew-v030-lcl-offset-'));
+  try {
+    const stateDir = path.join(tmpDir, 'state');
+    const cacheDir = path.join(tmpDir, 'cache');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const agent = new EverWatchTargetAgent({ manifest, stateDir, cacheDir });
+    const targetState = {};
+    const ingestRes = await agent.ingestCertificate(cert, targetState, { curLcl: 500005 });
+    assert.strictEqual(ingestRes.ok, true, `Expected PATCH_CERT accepted at Target LCL 500005, got ${JSON.stringify(ingestRes)}`);
+    assert.strictEqual(ingestRes.action, 'hot_swap_scheduled');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -218,6 +218,11 @@ function processWatcherRound(prevState, {
           prop.approvedCertId = certId;
           prop.approvedAtLcl = Number(lclSeqNo);
           prop.explicitApproval = inp.approval;
+          const anchorLcl = Math.max(
+            Number(prop.activateAtLcl || 0),
+            Number(inp.targetLclSeqNo || 0),
+            Number(lclSeqNo)
+          );
           const patchPayload = {
             certId,
             patchId: prop.patchId,
@@ -227,7 +232,11 @@ function processWatcherRound(prevState, {
             bundleSha256: prop.bundleSha256,
             ...(prop.bundleBase64 ? { bundleBase64: prop.bundleBase64 } : {}),
             bundleFileName: prop.bundleFileName,
-            activateAtLcl: Math.max(Number(prop.activateAtLcl), Number(lclSeqNo) + 1),
+            activateAtLcl: Math.max(
+              Number(prop.activateAtLcl || 0),
+              Number(inp.targetLclSeqNo || 0) + 1,
+              Number(lclSeqNo) + 1
+            ),
             canaryClusterId: prop.canaryClusterId,
             canaryVaultAddresses: prop.canaryVaultAddresses,
             explicitApproval: inp.approval,
@@ -239,7 +248,7 @@ function processWatcherRound(prevState, {
               tupleDigest: prop.verifiedTuple.tupleDigest,
             },
             issuedAtLcl: Number(lclSeqNo),
-            expiresAtLcl: Number(lclSeqNo) + Number(config.defaultGuardTtlRounds || 300),
+            expiresAtLcl: anchorLcl + Number(config.defaultGuardTtlRounds || 300),
           };
           certIntents.push({ certType: CERT_TYPES.PATCH, payload: patchPayload });
           if (prop.incidentId && state.incidents[prop.incidentId]) {
@@ -541,6 +550,7 @@ function processWatcherRound(prevState, {
         prop.approvedCertId = certId;
         prop.approvedAtLcl = Number(lclSeqNo);
 
+        const anchorLcl = Math.max(Number(prop.activateAtLcl || 0), Number(lclSeqNo));
         const patchPayload = {
           certId,
           patchId: prop.patchId,
@@ -550,7 +560,7 @@ function processWatcherRound(prevState, {
           bundleSha256: prop.bundleSha256,
           ...(prop.bundleBase64 ? { bundleBase64: prop.bundleBase64 } : {}),
           bundleFileName: prop.bundleFileName,
-          activateAtLcl: Math.max(Number(prop.activateAtLcl), Number(lclSeqNo) + 1),
+          activateAtLcl: Math.max(Number(prop.activateAtLcl || 0), Number(lclSeqNo) + 1),
           canaryClusterId: prop.canaryClusterId,
           canaryVaultAddresses: prop.canaryVaultAddresses,
           verification: {
@@ -561,7 +571,7 @@ function processWatcherRound(prevState, {
             tupleDigest: winningDigest,
           },
           issuedAtLcl: Number(lclSeqNo),
-          expiresAtLcl: Number(lclSeqNo) + Number(config.defaultGuardTtlRounds || 300),
+          expiresAtLcl: anchorLcl + Number(config.defaultGuardTtlRounds || 300),
         };
         certIntents.push({ certType: CERT_TYPES.PATCH, payload: patchPayload });
         if (prop.incidentId && state.incidents[prop.incidentId]) {

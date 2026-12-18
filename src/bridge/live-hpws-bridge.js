@@ -427,6 +427,7 @@ class EverWatchLiveHpwsBridge {
                 bundleSha256: synth.bundleSha256,
                 bundleBase64: synth.bundleBase64,
                 patchedCodeHash: ver.patchedCodeHash,
+                targetBaseLcl: Number(povResp.bundle.lclSeqNo || 0),
                 ok: Boolean(ver.ok),
                 gatesPassed: Number(ver.gatesPassed || 0),
                 failedGate: ver.failedGate || null,
@@ -590,7 +591,7 @@ class EverWatchLiveHpwsBridge {
             bundleSha256: act.bundleSha256,
             bundleBase64: act.bundleBase64,
             bundleFileName: act.bundleFileName,
-            activateAtLcl: lclSeqNo + 1,
+            activateAtLcl: Math.max(lclSeqNo + 1, Number(act.targetBaseLcl || 0) + 1),
           },
         });
         for (const senderPubKey of members) {
